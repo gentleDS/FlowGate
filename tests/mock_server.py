@@ -26,12 +26,19 @@ class ModelHandler(BaseHTTPRequestHandler):
                 self.close_connection = True
                 return
             # The test intentionally withholds the rest until the client sees event one.
-            self.server.release.wait(timeout=6)
+            if not data.get("include_usage"):
+                self.server.release.wait(timeout=6)
+            if data.get("include_usage"):
+                self.chunk(b'data: {"usage":{"total_')
+                self.chunk(b'tokens":12}}\n\n')
             self.chunk(b"data: [DONE]\n\n")
             self.chunk(b"")
             return
-        payload = json.dumps({"echo": data, "port": self.client_address[1],
-                              "replica": self.server.server_port}).encode()
+        result = {"echo": data, "port": self.client_address[1],
+                  "replica": self.server.server_port}
+        if data.get("include_usage"):
+            result["usage"] = {"total_tokens": 7}
+        payload = json.dumps(result).encode()
         self.send_response(data.get("status", 200))
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))

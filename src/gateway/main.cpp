@@ -2,6 +2,7 @@
 #include "control/registry.h"
 #include "http/downstream.h"
 #include "http/relay.h"
+#include "quota/budget.h"
 #include "scheduling/dispatcher.h"
 
 #include <boost/beast/http.hpp>
@@ -27,7 +28,18 @@ std::string setting(const char *name, std::string fallback = {}) {
     return raw ? raw : fallback;
 }
 
+template <class T> bool positiveSetting(const char *name, T &value) {
+    if (std::getenv(name) == nullptr) {
+        return true;
+    }
+    const auto input = setting(name);
+    auto end = input.data() + input.size();
+    const auto parsed = std::from_chars(input.data(), end, value);
+    return parsed.ec == std::errc{} && parsed.ptr == end && value > 0;
+}
+
 struct Configuration {
+    flowgate::quota::Policy policy;
     std::vector<flowgate::http::Upstream> upstreams{
         {setting("FG_UPSTREAM", "http://127.0.0.1:9001/v1/chat/completions"),
          setting("FG_UPSTREAM_KEY")}};
@@ -38,6 +50,16 @@ struct Configuration {
     uint16_t listenPort = 8080;
 
     bool load() {
+        if (!positiveSetting("FG_REDIS_PORT", policy.port) ||
+            !positiveSetting("FG_RPM", policy.rpm) || !positiveSetting("FG_TPM", policy.tpm)) {
+            return false;
+        }
+#ifndef FLOWGATE_REDIS
+        if (policy.port) {
+            std::cerr << "rebuild with FLOWGATE_REDIS enabled\n";
+            return false;
+        }
+#endif
         auto listen = setting("FG_PORT", "8080");
         auto last = listen.data() + listen.size();
         auto result = std::from_chars(listen.data(), last, listenPort);
@@ -121,6 +143,52 @@ void connectionChanged(const TcpConnectionPtr &conn) {
     });
 }
 
+void execute(const Configuration &config, flowgate::control::RouteTable &routes,
+             const std::shared_ptr<Downstream> &output, const std::string &body,
+             flowgate::Lane lane, Clock::time_point deadline) {
+    if (output->cancelled()) {
+        return;
+    }
+    auto fail = [&](int status, const char *message) {
+        output->finish(output->write(flowgate::http::errorResponse(status, message)));
+    };
+    if (Clock::now() >= deadline) {
+        return fail(504, "queue timeout");
+    }
+    auto index = routes.pick();
+    if (!index) {
+        return fail(503, "no healthy upstream");
+    }
+    flowgate::http::Output sink{[output](std::string_view chunk) { return output->write(chunk); },
+                                [output] { return output->cancelled(); },
+                                {}};
+#ifdef FLOWGATE_REDIS
+    flowgate::quota::Budget budget(config.policy, lane == flowgate::Lane::Batch);
+    const auto status = budget.reserve(body);
+    if (status != 200) {
+        return fail(status, status == 400   ? "invalid max_tokens"
+                            : status == 429 ? "application quota exceeded"
+                                            : "quota service unavailable");
+    }
+    sink.observe = [&](std::string_view bytes, bool streaming) {
+        budget.observe(bytes, streaming);
+    };
+#else
+    (void)lane;
+#endif
+    auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now());
+    auto result = flowgate::http::relay(config.upstreams[*index], body, sink, remaining);
+    if (result.upstreamFailed) {
+        routes.isolate(*index);
+    }
+    output->finish(result.complete);
+#ifdef FLOWGATE_REDIS
+    if (result.complete && !result.upstreamFailed) {
+        budget.settle();
+    }
+#endif
+}
+
 void onRequest(const TcpConnectionPtr &conn, muduo::net::Buffer *input, const Configuration &config,
                flowgate::Dispatcher &dispatcher, flowgate::control::RouteTable &routes) {
     auto session = boost::any_cast<SessionPtr>(conn->getContext());
@@ -152,24 +220,9 @@ void onRequest(const TcpConnectionPtr &conn, muduo::net::Buffer *input, const Co
     const auto deadline = Clock::now() + 30s;
     bool accepted =
         dispatcher.submit(*lane, [output = session->output, body = std::move(request.body()),
-                                  &config, &routes, deadline] {
-            flowgate::http::Output sink{
-                [output](std::string_view chunk) { return output->write(chunk); },
-                [output] { return output->cancelled(); }};
-            const auto remaining =
-                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now());
+                                  &config, &routes, deadline, lane = *lane] {
             try {
-                if (auto index = routes.pick()) {
-                    auto result =
-                        flowgate::http::relay(config.upstreams[*index], body, sink, remaining);
-                    if (result.upstreamFailed) {
-                        routes.isolate(*index);
-                    }
-                    output->finish(result.complete);
-                } else {
-                    output->finish(
-                        output->write(flowgate::http::errorResponse(503, "no healthy upstream")));
-                }
+                execute(config, routes, output, body, lane, deadline);
             } catch (const std::exception &) {
                 output->finish(false);
             }

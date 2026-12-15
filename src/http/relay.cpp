@@ -27,13 +27,18 @@ struct Exchange {
     const Output &output;
     bool started = false;
     std::string frame;
+    bool streaming = false;
 
     // 每个回调块是字节片段，既不按换行拆 JSON，也不假设它恰好是一条 SSE 事件。
     bool send(std::string_view bytes) {
         frame.clear();
         if (!started) {
             frame = responseHead(handle);
+            streaming = frame.find("text/event-stream") != std::string::npos;
             started = true;
+        }
+        if (output.observe && !bytes.empty()) {
+            output.observe(bytes, streaming);
         }
         char length[32];
         auto result = std::to_chars(length, length + sizeof(length), bytes.size(), 16);

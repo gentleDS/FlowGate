@@ -16,6 +16,7 @@ struct Upstream {
 struct Output {
     std::function<bool(std::string_view)> write;
     std::function<bool()> cancelled;
+    std::function<void(std::string_view, bool)> observe;
 };
 
 struct Result {

@@ -6,6 +6,7 @@
 - [v0.1.0 单机网关、调度器和测试记录](docs/releases/v0.1/README.md)
 - [v0.2.0 Krpc 控制链路与路由快照](docs/releases/v0.2/README.md)
 - [v0.3.0 双网关与 ZooKeeper 集成测试](docs/releases/v0.3/README.md)
+- [v0.4.0 Redis Lua 跨网关请求与 Token 配额](docs/releases/v0.4/README.md)
 - [源码复用记录](NOTICE.md)
 
 ## 从源码验证
@@ -15,6 +16,13 @@
 ```powershell
 docker build -t flowgate-dev:local -f deploy/Dockerfile.dev .
 docker run --rm --network none -v "${PWD}:/src:ro" flowgate-dev:local sh scripts/check.sh
+```
+
+完整集成验证在上述基础上执行以下命令。双网关、控制端、模拟模型、Redis 和 ZooKeeper 全部只使用临时容器中的回环网络。
+
+```powershell
+docker build -t flowgate-integration:local -f deploy/Dockerfile.integration .
+./scripts/integration.ps1
 ```
 
 ## 手动试用

@@ -1,0 +1,5 @@
+#pragma once
+namespace flowgate::quota {
+inline constexpr char reserveScript[] = R"lua(@RESERVE_LUA@)lua";
+inline constexpr char settleScript[] = R"lua(@SETTLE_LUA@)lua";
+} // namespace flowgate::quota
