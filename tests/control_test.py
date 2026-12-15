@@ -1,6 +1,7 @@
 """Real TCP integration between the controller, gateway and two model replicas."""
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -68,17 +69,33 @@ def main():
         if use_zk:
             env.pop("FG_CONTROL_PORT")
             env["FG_ZOOKEEPER"] = "127.0.0.1:2181"
-        controller = run_process(stack, [controller_bin, port, "1", "1"], stdout=record, env=env)
+        route_file = logs.with_name("routes")
+        route_file.write_text("1 1")
+        controller = run_process(stack, [controller_bin, port, "--routes", str(route_file)],
+                                 stdout=record, stderr=record, env=env)
         run_process(stack, [gateway], env=env)
         run_process(stack, [gateway], env=dict(env, FG_NODE="other", FG_PORT="8081"))
         wait_for(lambda: get_replica() == second and get_replica(8081) == second, 12)
         assert "node=local active=" in logs.read_text()
         assert "node=other active=" in logs.read_text()
+        route_file.write_text("2 0 1")
+        controller.send_signal(signal.SIGHUP)
+        wait_for(lambda: all(any(f"node={node} " in line and "applied_revision=2" in line
+                                 for line in logs.read_text().splitlines())
+                             for node in ("local", "other")))
+        assert {get_replica(), get_replica()} == {first, second}
+        route_file.write_text("3 1")
+        controller.send_signal(signal.SIGHUP)
+        wait_for(lambda: "applied_revision=3" in logs.read_text())
+        route_file.write_text("4 0 9")
+        controller.send_signal(signal.SIGHUP)
+        wait_for(lambda: "keeping revision 3" in logs.read_text())
+        wait_for(lambda: get_replica() == second and get_replica(8081) == second)
         controller.terminate()
         controller.wait(3)
         assert get_replica() == second, "lost cached snapshot"
         new_port = str(unused_port()) if use_zk else port
-        run_process(stack, [controller_bin, new_port, "2", "0"], env=env)
+        run_process(stack, [controller_bin, new_port, "4", "0"], env=env)
         wait_for(lambda: get_replica() == first and get_replica(8081) == first, 15)
         print("state sync, cached snapshot and controller restart passed")
 

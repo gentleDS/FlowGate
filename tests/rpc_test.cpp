@@ -53,14 +53,29 @@ int main() {
     snapshot.set_revision(5);
     snapshot.add_indices(1);
     snapshot.add_indices(0);
-    check(table.apply(snapshot) && table.pick() == 1 && table.pick() == 0);
+    check(table.apply(snapshot) && table.acquire()->index() == 1 && table.acquire()->index() == 0);
     snapshot.set_revision(3);
     check(!table.apply(snapshot));
     snapshot.set_revision(6);
     snapshot.add_indices(2);
     check(!table.apply(snapshot));
-    table.isolate(1);
-    check(table.pick() == 0);
-    table.isolate(0);
-    check(!table.pick());
+    using Outcome = flowgate::control::RouteTable::Outcome;
+    check(table.revision() == 5);
+    auto held = table.acquire();
+    const auto other = 1 - held->index();
+    for (int i = 0; i < 5; ++i) {
+        check(table.acquire()->index() == other);
+    }
+    table.acquire()->finish(Outcome::Failed);
+    auto stale = table.acquire();
+    check(stale->index() == held->index());
+    held->finish(Outcome::Failed);
+    stale->finish(Outcome::Healthy);
+    check(!table.acquire());
+    const auto later = std::chrono::steady_clock::now() + std::chrono::seconds(6);
+    auto first = table.acquire(later);
+    auto second = table.acquire(later);
+    check(first && second && first->index() != second->index() && !table.acquire(later));
+    first->finish(Outcome::Healthy);
+    check(table.acquire()->index() == first->index());
 }

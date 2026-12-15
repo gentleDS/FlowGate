@@ -1,17 +1,63 @@
 #pragma once
 
 #include "control.pb.h"
+#include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <mutex>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace flowgate::control {
 
-// 下标对应本地预先配置的上游。路由快照从控制面更新，工作线程只能选取现有端点。
+// 工作线程共享同一张表。控制端只能指定本地上游编号，无法更换携带密钥的目标地址。
 class RouteTable {
+    using Clock = std::chrono::steady_clock;
+    struct State {
+        std::size_t active = 0;
+        std::size_t weight = 0;
+        unsigned failures = 0;
+        bool probing = false;
+        Clock::time_point retryAt{};
+        uint64_t generation = 0;
+    };
+
   public:
-    explicit RouteTable(std::size_t count) : count_(count) {}
+    enum class Outcome { Neutral, Healthy, Failed };
+
+    // 租约的生命周期覆盖一次转发。取消、配额拒绝和异常走中性释放，不污染上游健康度。
+    class Lease {
+      public:
+        Lease(const Lease &) = delete;
+        Lease &operator=(const Lease &) = delete;
+        Lease(Lease &&other) noexcept
+            : owner_(std::exchange(other.owner_, nullptr)), index_(other.index_),
+              generation_(other.generation_) {}
+        ~Lease() {
+            finish(Outcome::Neutral);
+        }
+        std::size_t index() const {
+            return index_;
+        }
+        void finish(Outcome result) {
+            if (auto *owner = std::exchange(owner_, nullptr)) {
+                owner->release(index_, generation_, result);
+            }
+        }
+
+      private:
+        friend class RouteTable;
+        Lease(RouteTable *owner, std::size_t index, uint64_t generation)
+            : owner_(owner), index_(index), generation_(generation) {}
+        RouteTable *owner_;
+        std::size_t index_;
+        uint64_t generation_;
+    };
+
+    explicit RouteTable(std::size_t count) : states_(count) {
+        states_.at(0).weight = 1;
+    }
 
     bool apply(const rpc::Routes &update) {
         std::lock_guard lock(mutex_);
@@ -20,41 +66,82 @@ class RouteTable {
             return false;
         }
         for (auto index : update.indices()) {
-            if (index >= count_) {
+            if (index >= states_.size()) {
                 return false;
             }
         }
         routes_.assign(update.indices().begin(), update.indices().end());
+        for (auto &state : states_) {
+            state.weight = 0;
+        }
+        for (auto index : routes_) {
+            ++states_[index].weight;
+        }
         cursor_ = 0;
         revision_ = update.revision();
         return true;
     }
 
-    std::optional<std::size_t> pick() {
+    uint64_t revision() const {
         std::lock_guard lock(mutex_);
-        const auto now = Clock::now();
-        for (std::size_t i = 0; i < routes_.size(); ++i) {
-            const auto index = routes_[cursor_++ % routes_.size()];
-            if (now >= cooldown_[index]) {
-                return index;
-            }
-        }
-        return std::nullopt;
+        return revision_;
     }
 
-    void isolate(std::size_t index) {
+    std::optional<Lease> acquire(Clock::time_point now = Clock::now()) {
         std::lock_guard lock(mutex_);
-        cooldown_.at(index) = Clock::now() + std::chrono::seconds(5);
+        std::optional<std::size_t> selected;
+        for (std::size_t i = 0; i < routes_.size(); ++i) {
+            const auto pos = (cursor_ + i) % routes_.size();
+            const auto &candidate = states_[routes_[pos]];
+            if (candidate.probing || now < candidate.retryAt) {
+                continue;
+            }
+            if (!selected) {
+                selected = pos;
+                continue;
+            }
+            // 按在途数 / 权重比较，平局沿快照顺序轮转，避免长 SSE 持续堆积在同一端点。
+            const auto &best = states_[routes_[*selected]];
+            if (candidate.active * best.weight < best.active * candidate.weight) {
+                selected = pos;
+            }
+        }
+        if (!selected) {
+            return std::nullopt;
+        }
+        cursor_ = (*selected + 1) % routes_.size();
+        const auto index = routes_[*selected];
+        auto &state = states_[index];
+        ++state.active;
+        state.probing = state.failures != 0;
+        return Lease(this, index, state.generation);
     }
 
   private:
-    using Clock = std::chrono::steady_clock;
-    const std::size_t count_;
-    std::mutex mutex_;
+    void release(std::size_t index, uint64_t generation, Outcome outcome) {
+        std::lock_guard lock(mutex_);
+        auto &state = states_[index];
+        --state.active;
+        // 熔断前已发出的旧请求只能归还名额，不能覆盖新一轮探测结果。
+        if (state.generation != generation) {
+            return;
+        }
+        state.probing = false;
+        if (outcome == Outcome::Failed) {
+            ++state.generation;
+            state.failures = std::min(5u, state.failures + 1);
+            state.retryAt =
+                Clock::now() + std::chrono::seconds(std::min(60u, 5u << (state.failures - 1)));
+        } else if (outcome == Outcome::Healthy && state.failures) {
+            state.failures = 0;
+            state.retryAt = {};
+        }
+    }
+
+    mutable std::mutex mutex_;
     uint64_t revision_ = 0;
     std::vector<uint32_t> routes_{0};
-    std::vector<Clock::time_point> cooldown_ = std::vector<Clock::time_point>(count_);
+    std::vector<State> states_;
     std::size_t cursor_ = 0;
 };
-
 } // namespace flowgate::control

@@ -140,8 +140,8 @@ Result relay(const Upstream &upstream, const std::string &body, const Output &ou
     if (code == CURLE_OK) {
         long status = 0;
         curl_easy_getinfo(handle, CURLINFO_RESPONSE_CODE, &status);
-        return {exchange.send({}), status >= 500,
-                output.keepAlive}; // 仅完整响应才有 HTTP chunked 终止块。
+        return {exchange.send({}), status >= 500, output.keepAlive,
+                true}; // 仅完整响应才有 HTTP chunked 终止块。
     }
     if (exchange.started || output.cancelled()) {
         return {false, !output.cancelled() && code != CURLE_WRITE_ERROR};

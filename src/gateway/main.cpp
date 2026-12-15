@@ -135,8 +135,8 @@ void execute(const Configuration &config, flowgate::control::RouteTable &routes,
     if (Clock::now() >= queueDeadline) {
         return fail(504, "queue timeout");
     }
-    auto index = routes.pick();
-    if (!index) {
+    auto lease = routes.acquire();
+    if (!lease) {
         return fail(503, "no healthy upstream");
     }
     flowgate::http::Output sink{[output](std::string_view chunk) { return output->write(chunk); },
@@ -158,10 +158,11 @@ void execute(const Configuration &config, flowgate::control::RouteTable &routes,
     (void)lane;
 #endif
     auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now());
-    auto result = flowgate::http::relay(config.upstreams[*index], body, sink, remaining);
-    if (result.upstreamFailed) {
-        routes.isolate(*index);
-    }
+    auto result = flowgate::http::relay(config.upstreams[lease->index()], body, sink, remaining);
+    using Outcome = flowgate::control::RouteTable::Outcome;
+    lease->finish(result.upstreamFailed     ? Outcome::Failed
+                  : result.receivedResponse ? Outcome::Healthy
+                                            : Outcome::Neutral);
     output->finish(result.complete, result.reusable);
 #ifdef FLOWGATE_REDIS
     if (result.complete && !result.upstreamFailed) {

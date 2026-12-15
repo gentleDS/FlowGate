@@ -56,6 +56,7 @@ void Link::sync() {
     report.set_node(node_);
     report.set_active(status.active);
     report.set_waiting(status.waiting);
+    report.set_applied_revision(routes_.revision());
     const auto id = calls_.add([this](rpc::Pending::Reply reply) {
         if (!reply) {
             std::cerr << "control sync expired or disconnected\n";

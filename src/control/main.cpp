@@ -4,20 +4,58 @@
 #include <cstdlib>
 #include <optional>
 
+#include <atomic>
 #include <charconv>
+#include <csignal>
+#include <fstream>
 #include <iostream>
 #include <muduo/net/EventLoop.h>
 #include <muduo/net/TcpServer.h>
+#include <sstream>
 
 namespace {
 using namespace flowgate::rpc;
 
 // 启动参数为监听端口、配置版本及路由序列。重复编号可用于简单加权轮询。
-bool number(const char *text, uint64_t &value) {
-    std::string_view input(text);
+bool number(std::string_view input, uint64_t &value) {
     auto end = input.data() + input.size();
     auto result = std::from_chars(input.data(), end, value);
     return result.ec == std::errc{} && result.ptr == end;
+}
+
+std::atomic_flag reloadRequested = ATOMIC_FLAG_INIT;
+
+void requestReload(int) {
+    reloadRequested.test_and_set(std::memory_order_relaxed);
+}
+
+// 只在控制端主循环执行。先完整解析新配置，非法、空白或旧版本均保留原快照。
+bool reload(const std::string &path, Routes &current) {
+    std::ifstream file(path, std::ios::binary);
+    char data[1025];
+    file.read(data, sizeof(data));
+    if (file.bad() || !file.eof() || file.gcount() == 0) {
+        return false;
+    }
+    std::istringstream input(std::string(data, file.gcount()));
+    Routes next;
+    std::string token;
+    uint64_t value = 0;
+    if (!(input >> token) || !number(token, value) || value <= current.revision()) {
+        return false;
+    }
+    next.set_revision(value);
+    while (input >> token) {
+        if (next.indices_size() >= 64 || !number(token, value) || value > 1) {
+            return false;
+        }
+        next.add_indices(value);
+    }
+    if (next.indices().empty()) {
+        return false;
+    }
+    current.Swap(&next);
+    return true;
 }
 
 void handle(const muduo::net::TcpConnectionPtr &conn, muduo::net::Buffer *input,
@@ -36,7 +74,8 @@ void handle(const muduo::net::TcpConnectionPtr &conn, muduo::net::Buffer *input,
             return;
         }
         std::cout << "node=" << report.node() << " active=" << report.active()
-                  << " waiting=" << report.waiting() << std::endl;
+                  << " waiting=" << report.waiting()
+                  << " applied_revision=" << report.applied_revision() << std::endl;
         conn->send(encode(frame.header.request_id(), true, snapshot));
     }
 }
@@ -44,27 +83,50 @@ void handle(const muduo::net::TcpConnectionPtr &conn, muduo::net::Buffer *input,
 
 int main(int argc, char **argv) {
     uint64_t port = 0, revision = 0;
+    const bool fromFile = argc == 4 && std::string_view(argv[2]) == "--routes";
     if (argc < 4 || argc > 67 || !number(argv[1], port) || port == 0 || port > 65535 ||
-        !number(argv[2], revision) || !revision) {
-        std::cerr << "usage: flow-controller PORT REVISION INDEX [INDEX ...]\n";
+        (!fromFile && (!number(argv[2], revision) || !revision))) {
+        std::cerr << "usage: flow-controller PORT {REVISION INDEX [INDEX ...] | --routes FILE}\n";
         return 2;
     }
     Routes routes;
-    routes.set_revision(revision);
-    for (int i = 3; i < argc; ++i) {
-        uint64_t index = 0;
-        if (!number(argv[i], index) || index > 1) {
-            std::cerr << "upstream index must be 0 or 1\n";
+    if (fromFile) {
+        std::signal(SIGHUP, requestReload);
+        if (!reload(argv[3], routes)) {
+            std::cerr << "invalid initial routes\n";
             return 2;
         }
-        routes.add_indices(index);
+    } else {
+        routes.set_revision(revision);
+        for (int i = 3; i < argc; ++i) {
+            uint64_t index = 0;
+            if (!number(argv[i], index) || index > 1) {
+                std::cerr << "upstream index must be 0 or 1\n";
+                return 2;
+            }
+            routes.add_indices(index);
+        }
     }
     muduo::net::EventLoop loop;
+    auto snapshot = routes.SerializeAsString();
+    if (fromFile) {
+        loop.runEvery(0.25, [&, path = std::string(argv[3])] {
+            if (!reloadRequested.test(std::memory_order_relaxed)) {
+                return;
+            }
+            reloadRequested.clear(std::memory_order_relaxed);
+            if (reload(path, routes)) {
+                snapshot = routes.SerializeAsString();
+                std::cerr << "serving revision " << routes.revision() << std::endl;
+            } else {
+                std::cerr << "ignored route update, keeping revision " << routes.revision()
+                          << std::endl;
+            }
+        });
+    }
     muduo::net::TcpServer server(&loop, muduo::net::InetAddress(port, true), "controller");
     server.setMessageCallback(
-        [snapshot = routes.SerializeAsString()](const auto &conn, auto *input, auto) {
-            handle(conn, input, snapshot);
-        });
+        [&snapshot](const auto &conn, auto *input, auto) { handle(conn, input, snapshot); });
     server.start();
 #ifdef FLOWGATE_ZK
     std::optional<flowgate::control::Registry> registry;
