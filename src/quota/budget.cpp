@@ -36,13 +36,17 @@ int Budget::reserve(const std::string &body) {
         return 200;
     }
     auto json = Json::parse(body, nullptr, false);
-    if (!json.is_object() || !json.contains("max_tokens") ||
-        !json["max_tokens"].is_number_unsigned() || json["max_tokens"] > 1000000 ||
-        json["max_tokens"] == 0) {
+    if (!json.is_object() ||
+        json.contains("max_tokens") == json.contains("max_completion_tokens")) {
+        return 400;
+    }
+    const auto &limit =
+        json.at(json.contains("max_tokens") ? "max_tokens" : "max_completion_tokens");
+    if (!limit.is_number_unsigned() || limit > 1000000 || limit == 0) {
         return 400;
     }
     // 不依赖特定 tokenizer。先按请求字节数加输出上限预留，结束后以 usage 校正。
-    const int estimate = static_cast<int>(body.size()) + json["max_tokens"].get<int>();
+    const int estimate = static_cast<int>(body.size()) + limit.get<int>();
     auto *client = connection(policy_.port);
     if (!client) {
         return 503;

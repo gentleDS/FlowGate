@@ -20,6 +20,9 @@ struct Configuration {
     std::string node;
     uint16_t controller = 0;
     uint16_t listenPort = 8080;
+    bool listenAll = false;
+    int ioThreads = 2;
+    int maxConnections = 512;
 
     std::string metrics;
     int queueTimeoutMs = 30000;

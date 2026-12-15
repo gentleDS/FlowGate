@@ -49,7 +49,8 @@ def main():
             wait_for(lambda: redis_cli("HGET", "flowgate:v1:chat", "tokens") == "19")
             results = list(pool.map(lambda i: status(data, port=8080+i%2), range(12)))
         assert results.count(200) == 3 and results.count(429) == 9, results
-        assert status({"max_tokens": 900}, "batch") == 200
+        assert status({"max_tokens": 1, "max_completion_tokens": 1}, "batch") == 400
+        assert status({"max_completion_tokens": 900}, "batch") == 200
         assert status({"max_tokens": 900}, "batch", 8081) == 429
         assert redis_cli("HGET", "flowgate:v1:batch", "requests") == "1"
         redis.terminate()

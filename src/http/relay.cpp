@@ -9,7 +9,7 @@
 namespace flowgate::http {
 namespace {
 
-std::string responseHead(CURL *handle) {
+std::string responseHead(CURL *handle, bool keepAlive, bool &bodyAllowed) {
     long status = 0;
     char *type = nullptr;
     curl_easy_getinfo(handle, CURLINFO_RESPONSE_CODE, &status);
@@ -17,9 +17,11 @@ std::string responseHead(CURL *handle) {
 
     // 上游响应已由 curl 去除分块编码。下游重新分帧，只复制允许的媒体类型。
     const bool stream = type && std::string_view(type).starts_with("text/event-stream");
+    bodyAllowed = status != 204 && status != 304;
+    const std::string framing = bodyAllowed ? "Transfer-Encoding: chunked\r\n" : "";
     return "HTTP/1.1 " + std::to_string(status) +
            " Response\r\nContent-Type: " + (stream ? "text/event-stream" : "application/json") +
-           "\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+           "\r\n" + framing + "Connection: " + (keepAlive ? "keep-alive" : "close") + "\r\n\r\n";
 }
 
 struct Exchange {
@@ -28,14 +30,18 @@ struct Exchange {
     bool started = false;
     std::string frame;
     bool streaming = false;
+    bool bodyAllowed = true;
 
     // 每个回调块是字节片段，既不按换行拆 JSON，也不假设它恰好是一条 SSE 事件。
     bool send(std::string_view bytes) {
         frame.clear();
         if (!started) {
-            frame = responseHead(handle);
+            frame = responseHead(handle, output.keepAlive, bodyAllowed);
             streaming = frame.find("text/event-stream") != std::string::npos;
             started = true;
+        }
+        if (!bodyAllowed) {
+            return bytes.empty() && output.write(frame);
         }
         if (output.observe && !bytes.empty()) {
             output.observe(bytes, streaming);
@@ -115,6 +121,10 @@ Result relay(const Upstream &upstream, const std::string &body, const Output &ou
     Exchange exchange{handle, output, false, {}};
     curl_easy_setopt(handle, CURLOPT_URL, upstream.endpoint.c_str());
     curl_easy_setopt(handle, CURLOPT_PROTOCOLS_STR, "http,https");
+    // 单工作线程复用固定数量的上游连接，闲置过久则重新建连。
+    curl_easy_setopt(handle, CURLOPT_MAXCONNECTS, 8L);
+    curl_easy_setopt(handle, CURLOPT_MAXAGE_CONN, 60L);
+    curl_easy_setopt(handle, CURLOPT_TCP_KEEPALIVE, 1L);
     curl_easy_setopt(handle, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(handle, CURLOPT_HTTPHEADER, headers.list);
     curl_easy_setopt(handle, CURLOPT_POSTFIELDS, body.data());
@@ -130,7 +140,8 @@ Result relay(const Upstream &upstream, const std::string &body, const Output &ou
     if (code == CURLE_OK) {
         long status = 0;
         curl_easy_getinfo(handle, CURLINFO_RESPONSE_CODE, &status);
-        return {exchange.send({}), status >= 500}; // 仅完整响应才有 HTTP chunked 终止块。
+        return {exchange.send({}), status >= 500,
+                output.keepAlive}; // 仅完整响应才有 HTTP chunked 终止块。
     }
     if (exchange.started || output.cancelled()) {
         return {false, !output.cancelled() && code != CURLE_WRITE_ERROR};

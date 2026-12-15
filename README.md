@@ -2,7 +2,7 @@
 
 给在线对话和后台研究任务共享的 HTTP 上游设置并发边界。重点是 C++ 网络、调度及可复现的故障测试。
 
-**当前版本 v0.6.0** · [排队撤回、超时与监控](docs/releases/v0.6/README.md)
+**当前版本 v0.7.0** · [双向连接复用与流式背压](docs/releases/v0.7/README.md)
 
 | 入口 | 工作内容 |
 |---|---|
@@ -19,6 +19,7 @@
 - [v0.4.0 Redis Lua 跨网关请求与 Token 配额](docs/releases/v0.4/README.md)
 - [v0.5.0 本地混合负载实验](docs/releases/v0.5/README.md)
 - [v0.6.0 并发撤回和 Prometheus 格式计数器](docs/releases/v0.6/README.md)
+- [v0.7.0 双向连接复用与流式背压](docs/releases/v0.7/README.md)
 - [源码复用记录](NOTICE.md)
 
 ## 从源码验证

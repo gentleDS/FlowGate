@@ -17,7 +17,7 @@ ROUTE = "/v1/chat/completions"
 
 def request(data, key="chat", path=ROUTE, port=8080):
     conn = http.HTTPConnection("127.0.0.1", port, timeout=3)
-    conn.request("POST", path, json.dumps(data), {"Authorization": f"Bearer {key}"})
+    conn.request("POST", path, json.dumps(data), {"Authorization": f"Bearer {key}", "Connection": "close"})
     try:
         return conn.getresponse()
     finally:
@@ -68,6 +68,37 @@ class GatewayTest(unittest.TestCase):
                 ports.add(obj["port"])
         # At most one upstream socket per worker is needed for sequential requests.
         self.assertLessEqual(len(ports), 4)
+
+    def test_client_reuse_and_reauthentication(self):
+        self.model.release.set()
+        with closing(http.HTTPConnection("127.0.0.1", 8080, timeout=3)) as conn:
+            conn.connect()
+            original = conn.sock
+            for key, stream in [("batch", True), ("chat", False), ("invalid", False)]:
+                conn.request("POST", ROUTE, json.dumps({"stream": stream}),
+                             {"Authorization": "Bearer " + key})
+                self.assertIs(conn.sock, original)
+                with conn.getresponse() as response:
+                    if key == "invalid":
+                        self.assertEqual(response.status, 401)
+                        self.assertTrue(response.will_close)
+                    else:
+                        self.assertFalse(response.will_close)
+                        self.assertEqual(response.status, 200)
+                        if stream:
+                            self.assertTrue(response.read().endswith(b"data: [DONE]\n\n"))
+                        else:
+                            self.assertEqual(json.load(response)["echo"], {"stream": False})
+
+    def test_pipelined_requests_stay_ordered(self):
+        with closing(socket.create_connection(("127.0.0.1", 8080), timeout=3)) as client:
+            head = (b"POST /v1/chat/completions HTTP/1.1\r\nHost: local\r\n"
+                    b"Authorization: Bearer chat\r\nContent-Length: 7\r\n")
+            client.sendall(head + b'\r\n{"n":1}' + head + b'Connection: close\r\n\r\n{"n":2}')
+            with client.makefile("rb") as stream:
+                received = stream.read()
+            self.assertEqual(received.count(b"HTTP/1.1 200"), 2)
+            self.assertLess(received.index(b'"n": 1'), received.index(b'"n": 2'))
 
     def test_first_event_arrives_before_response_finishes(self):
         with request({"stream": True}) as response:
