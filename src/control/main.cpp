@@ -1,5 +1,8 @@
 #include "control.pb.h"
+#include "control/registry.h"
 #include "rpc/frame.h"
+#include <cstdlib>
+#include <optional>
 
 #include <charconv>
 #include <iostream>
@@ -63,5 +66,11 @@ int main(int argc, char **argv) {
             handle(conn, input, snapshot);
         });
     server.start();
+#ifdef FLOWGATE_ZK
+    std::optional<flowgate::control::Registry> registry;
+    if (auto *hosts = std::getenv("FG_ZOOKEEPER"); hosts && *hosts) {
+        registry.emplace(hosts, port);
+    }
+#endif
     loop.loop();
 }

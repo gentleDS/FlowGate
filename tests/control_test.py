@@ -10,10 +10,8 @@ from contextlib import ExitStack
 from pathlib import Path
 import tempfile
 
-from integration import GATEWAY, ROUTE, request
+from integration import ROUTE, request
 from mock_server import ModelServer
-
-CONTROLLER = sys.argv.pop(1)
 
 
 def run_process(stack, argv, **kwargs):
@@ -35,8 +33,8 @@ def wait_for(action, timeout=8):
     raise TimeoutError("control-plane state did not converge")
 
 
-def get_replica():
-    with request({}) as response:
+def get_replica(port=8080):
+    with request({}, port=port) as response:
         assert response.status == 200, response.status
         return json.load(response)["replica"]
 
@@ -56,6 +54,8 @@ def unused_port():
 
 
 def main():
+    gateway, controller_bin = sys.argv[1:3]
+    use_zk = "--discover" in sys.argv
     with ExitStack() as stack:
         logs = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "controller.log"
         record = stack.enter_context(logs.open("w"))
@@ -65,15 +65,21 @@ def main():
                    FG_UPSTREAM_KEY="mock-upstream", FG_BACKUP_KEY="mock-upstream",
                    FG_UPSTREAM=f"http://127.0.0.1:{first}{ROUTE}",
                    FG_BACKUP=f"http://127.0.0.1:{second}{ROUTE}", NO_PROXY="127.0.0.1")
-        controller = run_process(stack, [CONTROLLER, port, "1", "1"], stdout=record)
-        run_process(stack, [GATEWAY], env=env)
-        wait_for(lambda: get_replica() == second)
+        if use_zk:
+            env.pop("FG_CONTROL_PORT")
+            env["FG_ZOOKEEPER"] = "127.0.0.1:2181"
+        controller = run_process(stack, [controller_bin, port, "1", "1"], stdout=record, env=env)
+        run_process(stack, [gateway], env=env)
+        run_process(stack, [gateway], env=dict(env, FG_NODE="other", FG_PORT="8081"))
+        wait_for(lambda: get_replica() == second and get_replica(8081) == second, 12)
         assert "node=local active=" in logs.read_text()
+        assert "node=other active=" in logs.read_text()
         controller.terminate()
         controller.wait(3)
         assert get_replica() == second, "lost cached snapshot"
-        run_process(stack, [CONTROLLER, port, "2", "0"])
-        wait_for(lambda: get_replica() == first)
+        new_port = str(unused_port()) if use_zk else port
+        run_process(stack, [controller_bin, new_port, "2", "0"], env=env)
+        wait_for(lambda: get_replica() == first and get_replica(8081) == first, 15)
         print("state sync, cached snapshot and controller restart passed")
 
 

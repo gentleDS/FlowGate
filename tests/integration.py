@@ -12,12 +12,11 @@ from contextlib import closing
 
 from mock_server import ModelServer
 
-GATEWAY = sys.argv.pop(1)
 ROUTE = "/v1/chat/completions"
 
 
-def request(data, key="chat", path=ROUTE):
-    conn = http.HTTPConnection("127.0.0.1", 8080, timeout=3)
+def request(data, key="chat", path=ROUTE, port=8080):
+    conn = http.HTTPConnection("127.0.0.1", port, timeout=3)
     conn.request("POST", path, json.dumps(data), {"Authorization": f"Bearer {key}"})
     try:
         return conn.getresponse()
@@ -104,4 +103,5 @@ class GatewayTest(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    GATEWAY = sys.argv.pop(1)
     unittest.main(verbosity=2)

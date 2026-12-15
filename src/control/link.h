@@ -8,14 +8,16 @@
 namespace flowgate::control {
 
 // 只在网关主循环上使用。控制端不可达时，工作线程继续读取最后一份有效路由。
-class Link {
+class Link : public std::enable_shared_from_this<Link> {
   public:
     Link(muduo::net::EventLoop *loop, uint16_t port, std::string node, const Dispatcher &dispatcher,
          RouteTable &routes);
     void start();
+    ~Link();
 
   private:
     void sync();
+    void schedule();
     void receive(const muduo::net::TcpConnectionPtr &conn, muduo::net::Buffer *input);
     muduo::net::EventLoop *loop_;
     muduo::net::TcpClient client_;

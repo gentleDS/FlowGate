@@ -8,6 +8,7 @@
 |---|---|---|
 | src/Krpcheader.proto | src/rpc/Krpcheader.proto | 保留包名和原有字段，新增请求关联、协议版本和方向 |
 | src/Krpcchannel.cc、src/Krpcprovider.cc | src/rpc/frame.cpp | 复用长度前缀、网络字节序与序列化顺序，增加字段边界检查，统一响应帧 |
+| src/zookeeperutil.cc | src/control/registry.cpp | 沿用临时节点和子节点枚举，改用专用线程定期刷新并处理会话失效 |
 
 与旧式无请求 ID 的响应不互通。没有复制其他工作区项目的凭据、第三方构建产物或完整源代码树。
 

@@ -1,4 +1,5 @@
 #include "control/link.h"
+#include "control/registry.h"
 #include "http/downstream.h"
 #include "http/relay.h"
 #include "scheduling/dispatcher.h"
@@ -34,8 +35,15 @@ struct Configuration {
     std::string batch = setting("FG_BATCH_KEY");
     std::string node = setting("FG_NODE", "local");
     uint16_t controller = 0;
+    uint16_t listenPort = 8080;
 
     bool load() {
+        auto listen = setting("FG_PORT", "8080");
+        auto last = listen.data() + listen.size();
+        auto result = std::from_chars(listen.data(), last, listenPort);
+        if (result.ec != std::errc{} || result.ptr != last || listenPort == 0) {
+            return false;
+        }
         if (auto backup = setting("FG_BACKUP"); !backup.empty()) {
             upstreams.push_back({backup, setting("FG_BACKUP_KEY")});
         }
@@ -183,13 +191,35 @@ int main() {
     }
     {
         muduo::net::EventLoop loop;
-        muduo::net::TcpServer server(&loop, muduo::net::InetAddress(8080, true), "FlowGate");
+        muduo::net::TcpServer server(&loop, muduo::net::InetAddress(config.listenPort, true),
+                                     "FlowGate");
         flowgate::control::RouteTable routes(config.upstreams.size());
         flowgate::Dispatcher dispatcher({});
-        std::optional<flowgate::control::Link> control;
-        if (config.controller) {
-            control.emplace(&loop, config.controller, config.node, dispatcher, routes);
-            control->start();
+        std::shared_ptr<flowgate::control::Link> control;
+        auto changeEndpoint = [&](uint16_t port) {
+            control.reset();
+            if (port) {
+                control = std::make_shared<flowgate::control::Link>(&loop, port, config.node,
+                                                                    dispatcher, routes);
+                control->start();
+            }
+        };
+        auto zk = setting("FG_ZOOKEEPER");
+#ifdef FLOWGATE_ZK
+        std::optional<flowgate::control::Registry> discovery;
+        if (!zk.empty()) {
+            discovery.emplace(zk, 0, [&](uint16_t port) {
+                loop.queueInLoop([&, port] { changeEndpoint(port); });
+            });
+        }
+#else
+        if (!zk.empty()) {
+            std::cerr << "rebuild with FLOWGATE_ZK enabled\n";
+            return 2;
+        }
+#endif
+        if (zk.empty()) {
+            changeEndpoint(config.controller);
         }
         server.setThreadNum(2);
         server.setConnectionCallback(connectionChanged);

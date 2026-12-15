@@ -1,0 +1,5 @@
+# Optional image for the discovery and control-plane integration tests.
+FROM flowgate-dev:local
+RUN apt-get -o Acquire::Retries=4 update && apt-get -o Acquire::Retries=4 install -y --no-install-recommends \
+    libzookeeper-mt-dev nlohmann-json3-dev \
+    && rm -rf /var/lib/apt/lists/*

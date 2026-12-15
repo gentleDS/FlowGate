@@ -11,18 +11,39 @@ Link::Link(muduo::net::EventLoop *loop, uint16_t port, std::string node,
     : loop_(loop), client_(loop, muduo::net::InetAddress(port, true), "control"),
       node_(std::move(node)), dispatcher_(dispatcher), routes_(routes) {}
 
+Link::~Link() {
+    client_.stop();
+    client_.disconnect();
+}
+
 void Link::start() {
     client_.enableRetry();
-    client_.setConnectionCallback([this](const auto &conn) {
-        if (conn->connected()) {
-            sync();
-        } else {
-            calls_.disconnect();
+    // 注册中心切换端点后，旧连接的定时器和回包只能看到失效的 weak_ptr。
+    client_.setConnectionCallback([weak = weak_from_this()](const auto &conn) {
+        if (auto self = weak.lock()) {
+            if (conn->connected()) {
+                self->sync();
+            } else {
+                self->calls_.disconnect();
+            }
         }
     });
-    client_.setMessageCallback([this](const auto &conn, auto *in, auto) { receive(conn, in); });
+    client_.setMessageCallback([weak = weak_from_this()](const auto &conn, auto *in, auto) {
+        if (auto self = weak.lock()) {
+            self->receive(conn, in);
+        }
+    });
     client_.connect();
-    loop_->runEvery(1.0, [this] { sync(); });
+    schedule();
+}
+
+void Link::schedule() {
+    loop_->runAfter(1.0, [weak = weak_from_this()] {
+        if (auto self = weak.lock()) {
+            self->sync();
+            self->schedule();
+        }
+    });
 }
 
 void Link::sync() {
@@ -47,8 +68,8 @@ void Link::sync() {
     });
     conn->send(rpc::encode(id, false, report.SerializeAsString()));
     // 老连接超时不能误关新连接。迟到响应在 Pending 内按 ID 丢弃。
-    loop_->runAfter(2.5, [this, id, weak = std::weak_ptr(conn)] {
-        if (calls_.finish(id, std::nullopt)) {
+    loop_->runAfter(2.5, [owner = weak_from_this(), id, weak = std::weak_ptr(conn)] {
+        if (auto self = owner.lock(); self && self->calls_.finish(id, std::nullopt)) {
             if (auto timedOut = weak.lock()) {
                 timedOut->forceClose();
             }
