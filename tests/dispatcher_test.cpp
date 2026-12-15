@@ -1,9 +1,12 @@
 #include "scheduling/dispatcher.h"
 
+#include <array>
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <future>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 #include <string>
 
@@ -61,10 +64,67 @@ void checkBatchIsolation() {
     }
     require(secondRan, "queued batch lost");
 }
+void checkWithdrawAndOwnership() {
+    Dispatcher dispatcher({1, 1, 1, 3});
+    std::promise<void> started, release;
+    auto gate = release.get_future().share();
+    const auto running = dispatcher.submit(Lane::Batch, [&, gate] {
+        started.set_value();
+        gate.wait_for(3s);
+    });
+    started.get_future().wait();
+    require(!dispatcher.withdraw(running, Dispatcher::Reason::Expired), "removed running job");
+    auto body = std::make_shared<std::string>(1024 * 1024, 'x');
+    std::weak_ptr<std::string> observer = body;
+    auto ticket = dispatcher.submit(Lane::Batch, [body] {});
+    body.reset();
+    require(!observer.expired(), "queued job lost body");
+    require(dispatcher.withdraw(ticket, Dispatcher::Reason::Disconnected), "failed to cancel");
+    require(observer.expired(), "cancelled job retained body");
+    auto replacement = dispatcher.submit(Lane::Batch, [] {});
+    require(replacement && replacement != ticket, "slot or identity reused incorrectly");
+    require(!dispatcher.withdraw(ticket, Dispatcher::Reason::Expired),
+            "old timer cancelled replacement");
+    require(dispatcher.withdraw(replacement, Dispatcher::Reason::Expired), "timeout missed");
+    auto stats = dispatcher.stats();
+    require(stats.disconnected == 1 && stats.expired == 1 && stats.waiting == 0,
+            "cancel/expiry counters disagree");
+    release.set_value();
+}
+
+void checkRace() {
+    // 让工作线程、超时处理和断连并发竞争。具体胜者不确定，三者之和必须始终为一。
+    constexpr int rounds = 1000;
+    std::array<std::atomic<int>, rounds> winners{};
+    {
+        Dispatcher dispatcher({4, rounds, 3, 3});
+        std::array<Dispatcher::Ticket, rounds> tickets{};
+        std::barrier sync(3);
+        auto withdraw = [&](Dispatcher::Reason reason) {
+            for (int i = 0; i < rounds; ++i) {
+                sync.arrive_and_wait();
+                if (dispatcher.withdraw(tickets[i], reason)) {
+                    ++winners[i];
+                }
+            }
+        };
+        std::jthread timeout(withdraw, Dispatcher::Reason::Expired);
+        std::jthread cancel(withdraw, Dispatcher::Reason::Disconnected);
+        for (int i = 0; i < rounds; ++i) {
+            tickets[i] = dispatcher.submit(Lane::Batch, [&, i] { ++winners[i]; });
+            sync.arrive_and_wait();
+        }
+    }
+    for (const auto &winner : winners) {
+        require(winner == 1, "job lost or completed twice");
+    }
+}
 } // namespace
 
 int main() {
     checkOrderAndCapacity();
     checkBatchIsolation();
+    checkWithdrawAndOwnership();
+    checkRace();
     std::cout << "dispatcher tests passed\n";
 }

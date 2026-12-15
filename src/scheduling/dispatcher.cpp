@@ -1,5 +1,6 @@
 #include "scheduling/dispatcher.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <stdexcept>
 #include <utility>
@@ -28,26 +29,55 @@ Dispatcher::~Dispatcher() {
     }
 }
 
-bool Dispatcher::submit(Lane lane, Job job) {
+Dispatcher::Ticket Dispatcher::submit(Lane lane, Job job) {
     // 压测对照使用单一 FIFO 队列；调用方仍持有原始租户身份，配额不变。
     if (limits_.fifoBaseline) {
         lane = Lane::Interactive;
     }
+    Ticket ticket;
     {
         std::lock_guard lock(mutex_);
         auto &pending = lane == Lane::Interactive ? interactive_ : batch_;
         if (!job || closing_ || pending.size() >= limits_.waitingPerLane) {
-            return false;
+            ++counters_.rejected;
+            return rejected;
         }
-        pending.push_back(std::move(job));
+        ticket = counters_.accepted + 1;
+        pending.push_back({ticket, std::move(job)});
+        ++counters_.accepted;
     }
     changed_.notify_one();
-    return true;
+    return ticket;
+}
+
+bool Dispatcher::withdraw(Ticket ticket, Reason reason) {
+    // 两队长度都有上限。与 work() 在同一把锁下移除，保证只有一方获得执行权。
+    // job 可能捕获大请求体或带析构回调的对象，移出后在锁外释放。
+    Job abandoned;
+    std::lock_guard lock(mutex_);
+    for (auto *queue : {&interactive_, &batch_}) {
+        auto it = std::find_if(queue->begin(), queue->end(),
+                               [ticket](const Entry &entry) { return entry.ticket == ticket; });
+        if (it == queue->end()) {
+            continue;
+        }
+        abandoned = std::move(it->job);
+        queue->erase(it);
+        if (reason == Reason::Expired) {
+            ++counters_.expired;
+        } else {
+            ++counters_.disconnected;
+        }
+        return true;
+    }
+    return false;
 }
 
 Dispatcher::Stats Dispatcher::stats() const {
     std::lock_guard lock(mutex_);
-    return {interactive_.size() + batch_.size(), active_};
+    auto snapshot = counters_;
+    snapshot.waiting = interactive_.size() + batch_.size();
+    return snapshot;
 }
 
 bool Dispatcher::ready() const {
@@ -77,9 +107,9 @@ void Dispatcher::work(std::stop_token stop) {
         }
         const Lane lane = select();
         auto &pending = lane == Lane::Interactive ? interactive_ : batch_;
-        Job job = std::move(pending.front());
+        Job job = std::move(pending.front().job);
         pending.pop_front();
-        ++active_;
+        ++counters_.active;
         if (lane == Lane::Batch) {
             ++activeBatch_;
         }
@@ -93,11 +123,14 @@ void Dispatcher::work(std::stop_token stop) {
             std::fputs("flowgate: unhandled worker exception\n", stderr);
         }
         lock.lock();
-        --active_;
+        --counters_.active;
+        ++counters_.finished;
         if (lane == Lane::Batch) {
             --activeBatch_;
             changed_.notify_one();
         }
+        // 在释放任务捕获的对象之前解锁，析构回调也可以安全读取 stats()。
+        lock.unlock();
     }
 }
 

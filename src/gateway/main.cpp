@@ -1,8 +1,9 @@
 #include "control/link.h"
 #include "control/registry.h"
+#include "gateway/config.h"
+#include "gateway/metrics.h"
 #include "http/downstream.h"
 #include "http/relay.h"
-#include "quota/budget.h"
 #include "scheduling/dispatcher.h"
 
 #include <boost/beast/http.hpp>
@@ -10,10 +11,11 @@
 #include <muduo/net/EventLoop.h>
 #include <muduo/net/TcpServer.h>
 
-#include <charconv>
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
+#include <muduo/net/TimerId.h>
 #include <optional>
 
 namespace {
@@ -23,81 +25,9 @@ using flowgate::http::Downstream;
 using muduo::net::TcpConnectionPtr;
 using Clock = std::chrono::steady_clock;
 
-std::string setting(const char *name, std::string fallback = {}) {
-    const char *raw = std::getenv(name);
-    return raw ? raw : fallback;
-}
-
-template <class T> bool positiveSetting(const char *name, T &value) {
-    if (std::getenv(name) == nullptr) {
-        return true;
-    }
-    const auto input = setting(name);
-    auto end = input.data() + input.size();
-    const auto parsed = std::from_chars(input.data(), end, value);
-    return parsed.ec == std::errc{} && parsed.ptr == end && value > 0;
-}
-
-struct Configuration {
-    flowgate::quota::Policy policy;
-    std::vector<flowgate::http::Upstream> upstreams{
-        {setting("FG_UPSTREAM", "http://127.0.0.1:9001/v1/chat/completions"),
-         setting("FG_UPSTREAM_KEY")}};
-    std::string interactive = setting("FG_CHAT_KEY");
-    std::string batch = setting("FG_BATCH_KEY");
-    std::string node = setting("FG_NODE", "local");
-    uint16_t controller = 0;
-    uint16_t listenPort = 8080;
-
-    bool load() {
-        if (!positiveSetting("FG_REDIS_PORT", policy.port) ||
-            !positiveSetting("FG_RPM", policy.rpm) || !positiveSetting("FG_TPM", policy.tpm)) {
-            return false;
-        }
-#ifndef FLOWGATE_REDIS
-        if (policy.port) {
-            std::cerr << "rebuild with FLOWGATE_REDIS enabled\n";
-            return false;
-        }
-#endif
-        auto listen = setting("FG_PORT", "8080");
-        auto last = listen.data() + listen.size();
-        auto result = std::from_chars(listen.data(), last, listenPort);
-        if (result.ec != std::errc{} || result.ptr != last || listenPort == 0) {
-            return false;
-        }
-        if (auto backup = setting("FG_BACKUP"); !backup.empty()) {
-            upstreams.push_back({backup, setting("FG_BACKUP_KEY")});
-        }
-        auto port = setting("FG_CONTROL_PORT", "0");
-        const char *end = port.data() + port.size();
-        auto parsed = std::from_chars(port.data(), end, controller);
-        if (parsed.ec != std::errc{} || parsed.ptr != end || node.empty() || node.size() > 64 ||
-            node.find_first_of("\r\n") != std::string::npos) {
-            return false;
-        }
-        for (const auto &upstream : upstreams) {
-            if (upstream.bearer.find_first_of("\r\n") != std::string::npos) {
-                return false;
-            }
-        }
-        return !interactive.empty() && !batch.empty() && interactive != batch;
-    }
-
-    std::optional<flowgate::Lane> identify(const http::fields &fields) const {
-        if (fields.count(http::field::authorization) != 1) {
-            return std::nullopt;
-        }
-        auto auth = fields[http::field::authorization];
-        if (auth == "Bearer " + interactive) {
-            return flowgate::Lane::Interactive;
-        }
-        if (auth == "Bearer " + batch) {
-            return flowgate::Lane::Batch;
-        }
-        return std::nullopt;
-    }
-};
+using flowgate::Dispatcher;
+using flowgate::gateway::Configuration;
+using flowgate::gateway::setting;
 
 void reject(const TcpConnectionPtr &conn, int status, std::string_view reason) {
     conn->send(flowgate::http::errorResponse(status, reason));
@@ -116,15 +46,28 @@ struct Session {
 
     http::request_parser<http::string_body> parser;
     std::shared_ptr<Downstream> output;
+    std::optional<muduo::net::TimerId> timer;
+    Dispatcher::Ticket ticket = Dispatcher::rejected;
     bool dispatched = false;
+
+    void cancelTimer(muduo::net::EventLoop *loop) {
+        if (timer) {
+            loop->cancel(*timer);
+            timer.reset();
+        }
+    }
 };
 
 using SessionPtr = std::shared_ptr<Session>;
 
-void connectionChanged(const TcpConnectionPtr &conn) {
+void connectionChanged(const TcpConnectionPtr &conn, Dispatcher &dispatcher) {
     if (!conn->connected()) {
         if (auto session = boost::any_cast<SessionPtr>(conn->getMutableContext())) {
             (*session)->output->cancel();
+            (*session)->cancelTimer(conn->getLoop());
+            if ((*session)->ticket != Dispatcher::rejected) {
+                dispatcher.withdraw((*session)->ticket, Dispatcher::Reason::Disconnected);
+            }
         }
         return;
     }
@@ -132,7 +75,7 @@ void connectionChanged(const TcpConnectionPtr &conn) {
     conn->setContext(session);
     conn->setWriteCompleteCallback(
         [output = session->output](const TcpConnectionPtr &) { output->onDrained(); });
-    conn->getLoop()->runAfter(10, [weak = std::weak_ptr(conn)] {
+    session->timer = conn->getLoop()->runAfter(10, [weak = std::weak_ptr(conn)] {
         if (auto client = weak.lock(); client && client->connected()) {
             auto state = boost::any_cast<SessionPtr>(client->getContext());
             if (!state->dispatched) {
@@ -145,14 +88,14 @@ void connectionChanged(const TcpConnectionPtr &conn) {
 
 void execute(const Configuration &config, flowgate::control::RouteTable &routes,
              const std::shared_ptr<Downstream> &output, const std::string &body,
-             flowgate::Lane lane, Clock::time_point deadline) {
+             flowgate::Lane lane, Clock::time_point deadline, Clock::time_point queueDeadline) {
     if (output->cancelled()) {
         return;
     }
     auto fail = [&](int status, const char *message) {
         output->finish(output->write(flowgate::http::errorResponse(status, message)));
     };
-    if (Clock::now() >= deadline) {
+    if (Clock::now() >= queueDeadline) {
         return fail(504, "queue timeout");
     }
     auto index = routes.pick();
@@ -205,10 +148,23 @@ void onRequest(const TcpConnectionPtr &conn, muduo::net::Buffer *input, const Co
         return;
     }
     session->dispatched = true;
+    session->cancelTimer(conn->getLoop());
     if (error) {
         return reject(conn, error == http::error::body_limit ? 413 : 400, "invalid request");
     }
     auto request = parser.release();
+    if (request.method() == http::verb::get && request.target() == "/metrics" &&
+        !config.metrics.empty()) {
+        if (request.count(http::field::authorization) != 1 ||
+            request[http::field::authorization] != "Bearer " + config.metrics) {
+            return reject(conn, 401, "invalid metrics key");
+        }
+        // 监控查询不占用业务工作线程，队列饱和时仍能取到同一时刻的计数。
+        conn->send(flowgate::gateway::metricsResponse(dispatcher.stats()));
+        conn->shutdown();
+        conn->forceCloseWithDelay(2);
+        return;
+    }
     if (request.method() != http::verb::post || request.target() != "/v1/chat/completions") {
         return reject(conn, 404, "unknown route");
     }
@@ -217,26 +173,39 @@ void onRequest(const TcpConnectionPtr &conn, muduo::net::Buffer *input, const Co
         return reject(conn, 401, "invalid application key");
     }
 
-    const auto deadline = Clock::now() + 30s;
-    bool accepted =
+    const auto now = Clock::now();
+    const auto deadline = now + std::chrono::milliseconds(config.requestTimeoutMs);
+    const auto delay = std::min(config.queueTimeoutMs, config.requestTimeoutMs);
+    const auto queueDeadline = now + std::chrono::milliseconds(delay);
+    session->ticket =
         dispatcher.submit(*lane, [output = session->output, body = std::move(request.body()),
-                                  &config, &routes, deadline, lane = *lane] {
+                                  &config, &routes, deadline, queueDeadline, lane = *lane] {
             try {
-                execute(config, routes, output, body, lane, deadline);
+                execute(config, routes, output, body, lane, deadline, queueDeadline);
             } catch (const std::exception &) {
                 output->finish(false);
             }
         });
-    if (!accepted) {
-        reject(conn, 429, "queue full");
+    if (session->ticket == Dispatcher::rejected) {
+        return reject(conn, 429, "queue full");
     }
+    // 回调和断连都在连接所属的 I/O 线程执行。与工作线程的竞争由 withdraw 串行化。
+    // 一旦工作线程抢先取走任务，只有它可以返回错误，防止流中途混入第二个 HTTP 响应。
+    session->timer = conn->getLoop()->runAfter(
+        delay / 1000.0, [weak = std::weak_ptr(conn), ticket = session->ticket, &dispatcher] {
+            if (auto client = weak.lock();
+                client && client->connected() &&
+                dispatcher.withdraw(ticket, Dispatcher::Reason::Expired)) {
+                reject(client, 504, "queue timeout");
+            }
+        });
 }
 } // namespace
 
 int main() {
     Configuration config;
     if (!config.load()) {
-        std::cerr << "Invalid keys, node name or control port\n";
+        std::cerr << "Invalid credentials, timeouts, queue capacity, quota or port settings\n";
         return 2;
     }
     if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
@@ -247,9 +216,7 @@ int main() {
         muduo::net::TcpServer server(&loop, muduo::net::InetAddress(config.listenPort, true),
                                      "FlowGate");
         flowgate::control::RouteTable routes(config.upstreams.size());
-        flowgate::Limits limits;
-        limits.fifoBaseline = setting("FG_BENCH_FIFO") == "1";
-        flowgate::Dispatcher dispatcher(limits);
+        flowgate::Dispatcher dispatcher(config.limits);
         std::shared_ptr<flowgate::control::Link> control;
         auto changeEndpoint = [&](uint16_t port) {
             control.reset();
@@ -277,7 +244,8 @@ int main() {
             changeEndpoint(config.controller);
         }
         server.setThreadNum(2);
-        server.setConnectionCallback(connectionChanged);
+        server.setConnectionCallback(
+            [&dispatcher](const auto &conn) { connectionChanged(conn, dispatcher); });
         server.setMessageCallback(
             [&](const TcpConnectionPtr &conn, muduo::net::Buffer *input, muduo::Timestamp) {
                 onRequest(conn, input, config, dispatcher, routes);

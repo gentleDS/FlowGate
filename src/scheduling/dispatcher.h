@@ -2,6 +2,7 @@
 
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <mutex>
@@ -25,6 +26,8 @@ struct Limits {
 class Dispatcher {
   public:
     using Job = std::function<void()>;
+    using Ticket = std::uint64_t;
+    static constexpr Ticket rejected = 0;
 
     explicit Dispatcher(Limits limits);
     ~Dispatcher();
@@ -32,11 +35,18 @@ class Dispatcher {
     Dispatcher(const Dispatcher &) = delete;
     Dispatcher &operator=(const Dispatcher &) = delete;
 
-    // 不等待空位。返回 false 表示该队列已满或正在停机。
-    bool submit(Lane lane, Job job);
+    // 不等待空位。只有尚未被工作线程取走的票据才能撤回。
+    Ticket submit(Lane lane, Job job);
+    enum class Reason { Disconnected, Expired };
+    bool withdraw(Ticket ticket, Reason reason);
     struct Stats {
         std::size_t waiting;
         std::size_t active;
+        std::uint64_t accepted;
+        std::uint64_t rejected;
+        std::uint64_t expired;
+        std::uint64_t disconnected;
+        std::uint64_t finished;
     };
     Stats stats() const;
 
@@ -48,10 +58,14 @@ class Dispatcher {
     const Limits limits_;
     // 队列、计数器、轮次均由同一把锁保护，选队和占用名额不可分割。
     mutable std::mutex mutex_;
-    std::size_t active_ = 0;
+    Stats counters_{};
     std::condition_variable_any changed_;
-    std::deque<Job> interactive_;
-    std::deque<Job> batch_;
+    struct Entry {
+        Ticket ticket;
+        Job job;
+    };
+    std::deque<Entry> interactive_;
+    std::deque<Entry> batch_;
     std::size_t activeBatch_ = 0;
     std::size_t interactiveTurns_ = 0;
     bool closing_ = false;

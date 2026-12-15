@@ -16,6 +16,8 @@ class ModelHandler(BaseHTTPRequestHandler):
         if self.headers.get("Authorization") != "Bearer mock-upstream":
             self.send_error(403)
             return
+        with self.server.calls_lock:
+            self.server.calls += 1
         if data.get("stream"):
             if data.get("bench"):
                 time.sleep(0.15 if data["bench"] == "batch" else 0.015)
@@ -58,6 +60,8 @@ class ModelServer(ThreadingHTTPServer):
     def __init__(self, port=0):
         super().__init__(("127.0.0.1", port), ModelHandler)
         self.release = threading.Event()
+        self.calls_lock = threading.Lock()
+        self.calls = 0
 
 
 if __name__ == "__main__":

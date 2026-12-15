@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(FlowGate VERSION 0.5.0 LANGUAGES CXX)
+project(FlowGate VERSION 0.6.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -30,7 +30,7 @@ target_include_directories(krpc SYSTEM PUBLIC ${MUDUO_INCLUDE})
 target_link_libraries(krpc PUBLIC protobuf::libprotobuf ${MUDUO_NET} ${MUDUO_BASE} Threads::Threads Boost::headers)
 add_executable(flow-controller src/control/main.cpp)
 target_link_libraries(flow-controller PRIVATE krpc)
-add_executable(flowgate src/gateway/main.cpp src/control/link.cpp)
+add_executable(flowgate src/gateway/main.cpp src/gateway/config.cpp src/gateway/metrics.cpp src/control/link.cpp)
 target_link_libraries(flowgate PRIVATE scheduling relay krpc CURL::libcurl)
 
 option(FLOWGATE_ZK "Use the local ZooKeeper controller registry" OFF)
@@ -68,13 +68,15 @@ if(BUILD_TESTING)
     add_test(NAME scheduling COMMAND dispatcher_test)
     add_test(NAME gateway COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration.py
              $<TARGET_FILE:flowgate>)
+    add_test(NAME lifecycle COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/lifecycle_test.py
+             $<TARGET_FILE:flowgate>)
     add_executable(rpc_test tests/rpc_test.cpp)
     target_link_libraries(rpc_test PRIVATE krpc)
     add_test(NAME rpc COMMAND rpc_test)
     add_test(NAME control COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/control_test.py
              $<TARGET_FILE:flowgate> $<TARGET_FILE:flow-controller>)
-    set_tests_properties(gateway control PROPERTIES RESOURCE_LOCK gateway_port)
-    set_tests_properties(scheduling gateway rpc control PROPERTIES TIMEOUT 30)
+    set_tests_properties(gateway control lifecycle PROPERTIES RESOURCE_LOCK gateway_port)
+    set_tests_properties(scheduling gateway rpc control lifecycle PROPERTIES TIMEOUT 30)
     if(FLOWGATE_REDIS)
         add_test(NAME quota COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/quota_test.py
                  $<TARGET_FILE:flowgate>)
