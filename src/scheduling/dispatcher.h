@@ -7,11 +7,18 @@
 #include <functional>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace flowgate {
 
 enum class Lane { Interactive, Batch };
+
+struct AppLimits {
+    Lane lane;
+    std::size_t concurrency;
+    std::size_t waiting;
+};
 
 struct Limits {
     std::size_t workers = 4;
@@ -29,14 +36,18 @@ class Dispatcher {
     using Ticket = std::uint64_t;
     static constexpr Ticket rejected = 0;
 
-    explicit Dispatcher(Limits limits);
+    explicit Dispatcher(Limits limits, std::vector<AppLimits> applications = {});
     ~Dispatcher();
 
     Dispatcher(const Dispatcher &) = delete;
     Dispatcher &operator=(const Dispatcher &) = delete;
 
     // 不等待空位。只有尚未被工作线程取走的票据才能撤回。
-    Ticket submit(Lane lane, Job job);
+    Ticket submit(std::size_t application, Job job);
+    // 用于默认的在线、批量双应用配置。
+    Ticket submit(Lane lane, Job job) {
+        return submit(lane == Lane::Interactive ? 0u : 1u, std::move(job));
+    }
     enum class Reason { Disconnected, Expired };
     bool withdraw(Ticket ticket, Reason reason);
     struct Stats {
@@ -51,8 +62,6 @@ class Dispatcher {
     Stats stats() const;
 
   private:
-    bool ready() const;
-    Lane select();
     void work(std::stop_token stop);
 
     const Limits limits_;
@@ -63,7 +72,18 @@ class Dispatcher {
     struct Entry {
         Ticket ticket;
         Job job;
+        std::size_t application;
     };
+    struct AppState {
+        AppLimits limits;
+        std::size_t active = 0;
+        std::size_t waiting = 0;
+        std::uint64_t lastTurn = 0;
+    };
+    using Queue = std::deque<Entry>;
+    Queue::iterator candidate(Queue &queue);
+    std::vector<AppState> apps_;
+    std::uint64_t turns_ = 0;
     std::deque<Entry> interactive_;
     std::deque<Entry> batch_;
     std::size_t activeBatch_ = 0;

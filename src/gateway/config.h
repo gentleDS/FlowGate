@@ -5,18 +5,23 @@
 
 #include <boost/beast/http/fields.hpp>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 
 namespace flowgate::gateway {
 
 std::string setting(const char *name, std::string fallback = {});
 
+struct Application {
+    std::string id;
+    quota::Policy budget;
+    AppLimits limits;
+};
+
 // 在启动线程前完成解析。所有工作线程只读同一份配置。
 struct Configuration {
-    flowgate::quota::Policy policy;
+    std::vector<Application> applications;
     std::vector<http::Upstream> upstreams;
-    std::string interactive;
-    std::string batch;
     std::string node;
     uint16_t controller = 0;
     uint16_t listenPort = 8080;
@@ -30,6 +35,11 @@ struct Configuration {
     Limits limits;
 
     bool load();
-    std::optional<Lane> identify(const boost::beast::http::fields &fields) const;
+    std::vector<AppLimits> schedulingLimits() const;
+    std::optional<std::size_t> identify(const boost::beast::http::fields &fields) const;
+
+  private:
+    bool loadApplications(quota::Policy policy);
+    std::unordered_map<std::string, std::size_t> credentials_;
 };
 } // namespace flowgate::gateway

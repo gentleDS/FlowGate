@@ -15,7 +15,7 @@ struct Policy {
 class Budget {
   public:
     // 一次出队任务对应一张票据。Redis 调用只能发生在工作线程。
-    explicit Budget(Policy policy, bool batch);
+    explicit Budget(Policy policy, const std::string &application);
     int reserve(const std::string &body);
     void observe(std::string_view bytes, bool streaming);
     void settle();

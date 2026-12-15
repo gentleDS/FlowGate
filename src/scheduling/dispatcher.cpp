@@ -7,10 +7,21 @@
 
 namespace flowgate {
 
-Dispatcher::Dispatcher(Limits limits) : limits_(limits) {
+Dispatcher::Dispatcher(Limits limits, std::vector<AppLimits> applications) : limits_(limits) {
     if (limits.workers == 0 || limits.waitingPerLane == 0 || limits.batchConcurrency == 0 ||
         limits.batchConcurrency > limits.workers || limits.interactiveWeight == 0) {
         throw std::invalid_argument("invalid dispatcher limits");
+    }
+    if (applications.empty()) {
+        applications = {{Lane::Interactive, limits.workers, limits.waitingPerLane},
+                        {Lane::Batch, limits.workers, limits.waitingPerLane}};
+    }
+    for (const auto &app : applications) {
+        if (!app.concurrency || app.concurrency > limits.workers || !app.waiting ||
+            app.waiting > limits.waitingPerLane) {
+            throw std::invalid_argument("invalid application limits");
+        }
+        apps_.push_back({app});
     }
     for (std::size_t i = 0; i < limits.workers; ++i) {
         threads_.emplace_back([this](std::stop_token stop) { work(stop); });
@@ -29,21 +40,25 @@ Dispatcher::~Dispatcher() {
     }
 }
 
-Dispatcher::Ticket Dispatcher::submit(Lane lane, Job job) {
-    // 压测对照使用单一 FIFO 队列；调用方仍持有原始租户身份，配额不变。
-    if (limits_.fifoBaseline) {
-        lane = Lane::Interactive;
-    }
+Dispatcher::Ticket Dispatcher::submit(std::size_t application, Job job) {
     Ticket ticket;
     {
         std::lock_guard lock(mutex_);
+        if (application >= apps_.size()) {
+            ++counters_.rejected;
+            return rejected;
+        }
+        auto &app = apps_[application];
+        const auto lane = limits_.fifoBaseline ? Lane::Interactive : app.limits.lane;
         auto &pending = lane == Lane::Interactive ? interactive_ : batch_;
-        if (!job || closing_ || pending.size() >= limits_.waitingPerLane) {
+        if (!job || closing_ || app.waiting >= app.limits.waiting ||
+            pending.size() >= limits_.waitingPerLane) {
             ++counters_.rejected;
             return rejected;
         }
         ticket = counters_.accepted + 1;
-        pending.push_back({ticket, std::move(job)});
+        pending.push_back({ticket, std::move(job), application});
+        ++app.waiting;
         ++counters_.accepted;
     }
     changed_.notify_one();
@@ -62,6 +77,7 @@ bool Dispatcher::withdraw(Ticket ticket, Reason reason) {
             continue;
         }
         abandoned = std::move(it->job);
+        --apps_[it->application].waiting;
         queue->erase(it);
         if (reason == Reason::Expired) {
             ++counters_.expired;
@@ -80,37 +96,63 @@ Dispatcher::Stats Dispatcher::stats() const {
     return snapshot;
 }
 
-bool Dispatcher::ready() const {
-    return !interactive_.empty() || (!batch_.empty() && activeBatch_ < limits_.batchConcurrency);
-}
-
-Lane Dispatcher::select() {
-    const bool batchReady = !batch_.empty() && activeBatch_ < limits_.batchConcurrency;
-    // 只在两组都能运行时计权，避免空闲阶段积累额度引起后续突发。
-    if (!batchReady) {
-        return Lane::Interactive;
+Dispatcher::Queue::iterator Dispatcher::candidate(Queue &queue) {
+    // 两级调度。应用内保持 FIFO，同组优先服务最久未拿到执行机会的应用。
+    // 跳过已达到并发上限的应用，避免队首的长流堵住其他租户。
+    // 单应用队列是默认路径，直接检查队首即可。
+    if (!queue.empty()) {
+        const auto &front = apps_[queue.front().application];
+        if (front.waiting == queue.size()) {
+            return front.active < front.limits.concurrency ? queue.begin() : queue.end();
+        }
     }
-    if (!interactive_.empty() && interactiveTurns_ < limits_.interactiveWeight) {
-        ++interactiveTurns_;
-        return Lane::Interactive;
+    auto best = queue.end();
+    for (auto it = queue.begin(); it != queue.end(); ++it) {
+        const auto &app = apps_[it->application];
+        if (app.active >= app.limits.concurrency) {
+            continue;
+        }
+        if (best == queue.end() || app.lastTurn < apps_[best->application].lastTurn) {
+            best = it;
+            if (!app.lastTurn || limits_.fifoBaseline) {
+                break;
+            }
+        }
     }
-    interactiveTurns_ = 0;
-    return Lane::Batch;
+    return best;
 }
 
 void Dispatcher::work(std::stop_token stop) {
     for (;;) {
         std::unique_lock lock(mutex_);
-        changed_.wait(lock, stop, [this] { return closing_ || ready(); });
-        if (!ready()) {
+        Queue::iterator online, batch;
+        changed_.wait(lock, stop, [&] {
+            online = candidate(interactive_);
+            batch = activeBatch_ < limits_.batchConcurrency ? candidate(batch_) : batch_.end();
+            return closing_ || online != interactive_.end() || batch != batch_.end();
+        });
+        const bool hasOnline = online != interactive_.end();
+        const bool hasBatch = batch != batch_.end();
+        if (!hasOnline && !hasBatch) {
             return;
         }
-        const Lane lane = select();
-        auto &pending = lane == Lane::Interactive ? interactive_ : batch_;
-        Job job = std::move(pending.front().job);
-        pending.pop_front();
+        const bool takeBatch =
+            hasBatch && (!hasOnline || interactiveTurns_ >= limits_.interactiveWeight);
+        if (takeBatch) {
+            interactiveTurns_ = 0;
+        } else if (hasBatch) {
+            ++interactiveTurns_;
+        }
+        auto &pending = takeBatch ? batch_ : interactive_;
+        auto selected = takeBatch ? batch : online;
+        auto &app = apps_[selected->application];
+        --app.waiting;
+        ++app.active;
+        app.lastTurn = ++turns_;
+        Job job = std::move(selected->job);
+        pending.erase(selected);
         ++counters_.active;
-        if (lane == Lane::Batch) {
+        if (takeBatch) {
             ++activeBatch_;
         }
         lock.unlock();
@@ -125,10 +167,11 @@ void Dispatcher::work(std::stop_token stop) {
         lock.lock();
         --counters_.active;
         ++counters_.finished;
-        if (lane == Lane::Batch) {
+        if (takeBatch) {
             --activeBatch_;
-            changed_.notify_one();
         }
+        --app.active;
+        changed_.notify_one();
         // 在释放任务捕获的对象之前解锁，析构回调也可以安全读取 stats()。
         lock.unlock();
     }

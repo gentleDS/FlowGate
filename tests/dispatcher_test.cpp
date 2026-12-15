@@ -92,6 +92,45 @@ void checkWithdrawAndOwnership() {
     release.set_value();
 }
 
+void checkApplicationIsolation() {
+    std::promise<void> started, release, served;
+    auto gate = release.get_future().share();
+    std::atomic<bool> overlap = false;
+    Dispatcher dispatcher({2, 4, 1, 3}, {{Lane::Interactive, 1, 1}, {Lane::Interactive, 1, 2}});
+    dispatcher.submit(0, [&] {
+        started.set_value();
+        gate.wait_for(4s);
+    });
+    started.get_future().wait();
+    const auto pending = dispatcher.submit(0, [&] { overlap = true; });
+    require(pending && !dispatcher.submit(0, [] {}), "application queue not bounded");
+    require(dispatcher.submit(1, [&] { served.set_value(); }), "sibling application rejected");
+    require(served.get_future().wait_for(2s) == std::future_status::ready && !overlap,
+            "sibling blocked or application concurrency breached");
+    require(dispatcher.withdraw(pending, Dispatcher::Reason::Disconnected), "withdrawal failed");
+    require(dispatcher.submit(0, [] {}), "application slot leaked");
+    release.set_value();
+}
+
+void checkFairTurns() {
+    std::promise<void> started, release;
+    auto gate = release.get_future().share();
+    std::string order;
+    {
+        Dispatcher dispatcher({1, 8, 1, 3}, {{Lane::Interactive, 1, 4}, {Lane::Interactive, 1, 4}});
+        dispatcher.submit(0, [&] {
+            started.set_value();
+            gate.wait_for(3s);
+        });
+        started.get_future().wait();
+        for (char c : std::string("123abc")) {
+            dispatcher.submit(c < 'a' ? 0 : 1, [&, c] { order += c; });
+        }
+        release.set_value();
+    }
+    require(order == "a1b2c3", "same-priority fairness or FIFO order broken");
+}
+
 void checkRace() {
     // 让工作线程、超时处理和断连并发竞争。具体胜者不确定，三者之和必须始终为一。
     constexpr int rounds = 1000;
@@ -125,6 +164,8 @@ int main() {
     checkOrderAndCapacity();
     checkBatchIsolation();
     checkWithdrawAndOwnership();
+    checkApplicationIsolation();
+    checkFairTurns();
     checkRace();
     std::cout << "dispatcher tests passed\n";
 }

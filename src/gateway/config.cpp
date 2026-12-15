@@ -7,6 +7,8 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <sstream>
+#include <unordered_set>
 
 namespace flowgate::gateway {
 std::string setting(const char *name, std::string fallback) {
@@ -65,8 +67,8 @@ bool validEndpoint(const std::string &endpoint) {
 } // namespace
 
 bool Configuration::load() {
-    if (!readSecret("FG_CHAT_KEY", interactive) || !readSecret("FG_BATCH_KEY", batch) ||
-        !readSecret("FG_METRICS_KEY", metrics)) {
+    quota::Policy policy;
+    if (!readSecret("FG_METRICS_KEY", metrics)) {
         return false;
     }
     node = setting("FG_NODE", "local");
@@ -129,23 +131,80 @@ bool Configuration::load() {
             return false;
         }
     }
-    return !interactive.empty() && !batch.empty() && interactive != batch &&
-           metrics != interactive && metrics != batch;
+    return loadApplications(policy);
 }
 
-std::optional<flowgate::Lane>
-Configuration::identify(const boost::beast::http::fields &fields) const {
+bool Configuration::loadApplications(quota::Policy policy) {
+    // 凭据只用于本地鉴权，队列使用下标，Redis 使用稳定应用 ID。轮换密钥不会重置预算。
+    auto add = [&](Application app, const std::string &variable) {
+        std::string key;
+        if (!readSecret(variable, key) || key.empty() || key == metrics ||
+            !credentials_.emplace("Bearer " + key, applications.size()).second) {
+            return false;
+        }
+        applications.push_back(std::move(app));
+        return true;
+    };
+    auto file = setting("FG_APPS_FILE");
+    if (file.empty()) {
+        return add({"chat", policy, {Lane::Interactive, limits.workers, limits.waitingPerLane}},
+                   "FG_CHAT_KEY") &&
+               add({"batch", policy, {Lane::Batch, limits.workers, limits.waitingPerLane}},
+                   "FG_BATCH_KEY");
+    }
+    if (limits.fifoBaseline || std::getenv("FG_CHAT_KEY") || std::getenv("FG_BATCH_KEY") ||
+        std::getenv("FG_CHAT_KEY_FILE") || std::getenv("FG_BATCH_KEY_FILE") ||
+        std::getenv("FG_RPM") || std::getenv("FG_TPM")) {
+        return false;
+    }
+    std::ifstream input(file);
+    std::unordered_set<std::string> names;
+    std::string line;
+    while (std::getline(input, line)) {
+        std::istringstream row(line);
+        std::string id, lane, extra;
+        if (!(row >> id) || id.starts_with('#')) {
+            continue;
+        }
+        AppLimits cap{};
+        quota::Policy budget{policy.port};
+        if (!(row >> lane >> cap.concurrency >> cap.waiting >> budget.rpm >> budget.tpm) ||
+            row >> extra || id.size() > 48 ||
+            id.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != std::string::npos ||
+            !names.insert(id).second || names.size() > 256 || (lane != "chat" && lane != "batch") ||
+            !cap.concurrency || cap.concurrency > limits.workers || !cap.waiting ||
+            cap.waiting > limits.waitingPerLane) {
+            return false;
+        }
+        // 禁止在未连接 Redis 时静默忽略非零配额。
+        if (policy.port ? (budget.rpm <= 0 || budget.tpm <= 0) : (budget.rpm || budget.tpm)) {
+            return false;
+        }
+        cap.lane = lane == "chat" ? Lane::Interactive : Lane::Batch;
+        if (!add({id, budget, cap}, "FG_APP_" + id + "_KEY")) {
+            return false;
+        }
+    }
+    return input.eof() && !input.bad() && !applications.empty();
+}
+
+std::vector<AppLimits> Configuration::schedulingLimits() const {
+    std::vector<AppLimits> result;
+    for (const auto &app : applications) {
+        result.push_back(app.limits);
+    }
+    return result;
+}
+
+std::optional<std::size_t> Configuration::identify(const boost::beast::http::fields &fields) const {
     if (fields.count(boost::beast::http::field::authorization) != 1) {
         return std::nullopt;
     }
-    auto auth = fields[boost::beast::http::field::authorization];
-    if (auth == "Bearer " + interactive) {
-        return flowgate::Lane::Interactive;
+    const auto found =
+        credentials_.find(std::string(fields[boost::beast::http::field::authorization]));
+    if (found == credentials_.end()) {
+        return std::nullopt;
     }
-    if (auth == "Bearer " + batch) {
-        return flowgate::Lane::Batch;
-    }
-    return std::nullopt;
+    return found->second;
 }
-
 } // namespace flowgate::gateway

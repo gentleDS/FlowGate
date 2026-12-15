@@ -2,6 +2,7 @@
 import os
 import subprocess
 import sys
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from tempfile import TemporaryDirectory
@@ -53,6 +54,26 @@ def main():
         assert status({"max_completion_tokens": 900}, "batch") == 200
         assert status({"max_tokens": 900}, "batch", 8081) == 429
         assert redis_cli("HGET", "flowgate:v1:batch", "requests") == "1"
+        apps = Path(temp) / "apps.conf"
+        apps.write_text("SEARCH chat 1 2 2 2500\nHELP chat 2 4 1 1500\nJOBS batch 1 1 3 5000\n")
+        custom = dict(os.environ, FG_APPS_FILE=str(apps), FG_APP_SEARCH_KEY="search",
+                      FG_APP_HELP_KEY="help", FG_APP_JOBS_KEY="jobs",
+                      FG_UPSTREAM_KEY="mock-upstream", FG_REDIS_PORT=redis_port,
+                      FG_UPSTREAM=f"http://127.0.0.1:{model}{ROUTE}", NO_PROXY="127.0.0.1")
+        invalid = dict(custom, FG_APP_SEARCH_KEY="help", FG_PORT="8084")
+        assert subprocess.run([sys.argv[1]], env=invalid, timeout=3).returncode == 2
+        for port in (8082, 8083):
+            run_process(stack, [sys.argv[1]], env=dict(custom, FG_PORT=str(port)))
+            wait_for(lambda: status({}, "chat", port) == 401)
+        assert status({"max_tokens": 900, "n": 3}, "search", 8082) == 429
+        assert status(data, "search", 8082) == 200
+        assert status(data, "search", 8083) == 200
+        assert status(data, "search", 8082) == 429
+        assert status(data, "help", 8083) == 200
+        assert status(data, "help", 8082) == 429
+        assert status(data, "jobs", 8082) == 200
+        assert redis_cli("HGET", "flowgate:v1:SEARCH", "requests") == "2"
+        assert redis_cli("HGET", "flowgate:v1:HELP", "requests") == "1"
         redis.terminate()
         redis.wait(3)
         assert status(data, "batch") == 503

@@ -28,8 +28,8 @@ redisContext *connection(uint16_t port) {
 constexpr auto kUsageBuffer = 256 * 1024;
 } // namespace
 
-Budget::Budget(Policy policy, bool batch)
-    : policy_(policy), key_(batch ? "flowgate:v1:batch" : "flowgate:v1:chat") {}
+Budget::Budget(Policy policy, const std::string &application)
+    : policy_(policy), key_("flowgate:v1:" + application) {}
 
 int Budget::reserve(const std::string &body) {
     if (!policy_.port) {
@@ -46,7 +46,12 @@ int Budget::reserve(const std::string &body) {
         return 400;
     }
     // 不依赖特定 tokenizer。先按请求字节数加输出上限预留，结束后以 usage 校正。
-    const int estimate = static_cast<int>(body.size()) + limit.get<int>();
+    // 多候选请求可能产生 n 份输出，不能只按单个候选预留。
+    if (json.contains("n") &&
+        (!json["n"].is_number_unsigned() || json["n"] == 0 || json["n"] > 1000)) {
+        return 400;
+    }
+    const int estimate = static_cast<int>(body.size()) + limit.get<int>() * json.value("n", 1);
     auto *client = connection(policy_.port);
     if (!client) {
         return 503;

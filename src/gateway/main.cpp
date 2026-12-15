@@ -124,7 +124,7 @@ void Service::begin(const TcpConnectionPtr &conn, bool reused) {
 
 void execute(const Configuration &config, flowgate::control::RouteTable &routes,
              const std::shared_ptr<Downstream> &output, const std::string &body,
-             flowgate::Lane lane, Clock::time_point deadline, Clock::time_point queueDeadline,
+             std::size_t appIndex, Clock::time_point deadline, Clock::time_point queueDeadline,
              bool keepAlive) {
     if (output->cancelled()) {
         return;
@@ -144,10 +144,11 @@ void execute(const Configuration &config, flowgate::control::RouteTable &routes,
                                 {},
                                 keepAlive};
 #ifdef FLOWGATE_REDIS
-    flowgate::quota::Budget budget(config.policy, lane == flowgate::Lane::Batch);
+    const auto &app = config.applications[appIndex];
+    flowgate::quota::Budget budget(app.budget, app.id);
     const auto status = budget.reserve(body);
     if (status != 200) {
-        return fail(status, status == 400   ? "invalid max_tokens"
+        return fail(status, status == 400   ? "invalid output token limit or candidate count"
                             : status == 429 ? "application quota exceeded"
                                             : "quota service unavailable");
     }
@@ -155,7 +156,7 @@ void execute(const Configuration &config, flowgate::control::RouteTable &routes,
         budget.observe(bytes, streaming);
     };
 #else
-    (void)lane;
+    (void)appIndex;
 #endif
     auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now());
     auto result = flowgate::http::relay(config.upstreams[lease->index()], body, sink, remaining);
@@ -224,8 +225,8 @@ void Service::onRequest(const TcpConnectionPtr &conn, muduo::net::Buffer *input)
     if (request.method() != http::verb::post || request.target() != "/v1/chat/completions") {
         return reject(conn, 404, "unknown route");
     }
-    auto lane = config.identify(request);
-    if (!lane) {
+    auto appIndex = config.identify(request);
+    if (!appIndex) {
         return reject(conn, 401, "invalid application key");
     }
 
@@ -235,10 +236,10 @@ void Service::onRequest(const TcpConnectionPtr &conn, muduo::net::Buffer *input)
     const auto queueDeadline = now + std::chrono::milliseconds(delay);
     const bool keepAlive = request.version() == 11 && request.keep_alive();
     session->ticket =
-        dispatcher.submit(*lane, [output = session->output, body = std::move(request.body()), this,
-                                  keepAlive, deadline, queueDeadline, lane = *lane] {
+        dispatcher.submit(*appIndex, [output = session->output, body = std::move(request.body()),
+                                      this, keepAlive, deadline, queueDeadline, index = *appIndex] {
             try {
-                execute(config, routes, output, body, lane, deadline, queueDeadline, keepAlive);
+                execute(config, routes, output, body, index, deadline, queueDeadline, keepAlive);
             } catch (const std::exception &) {
                 output->finish(false);
             }
@@ -270,7 +271,7 @@ int main() {
     {
         muduo::net::EventLoop loop;
         flowgate::control::RouteTable routes(config.upstreams.size());
-        flowgate::Dispatcher dispatcher(config.limits);
+        flowgate::Dispatcher dispatcher(config.limits, config.schedulingLimits());
         Service service{config, dispatcher, routes};
         muduo::net::TcpServer server(
             &loop, muduo::net::InetAddress(config.listenPort, !config.listenAll), "FlowGate");
