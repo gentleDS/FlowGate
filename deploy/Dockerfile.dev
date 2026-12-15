@@ -1,0 +1,16 @@
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential cmake ninja-build ca-certificates curl git python3 \
+    libboost-dev libcurl4-openssl-dev libprotobuf-dev protobuf-compiler \
+    libhiredis-dev redis-server clang-format \
+    && rm -rf /var/lib/apt/lists/*
+
+# Muduo is built separately because its legacy CMake flags don't apply to FlowGate.
+ARG MUDUO_REF=v2.0.2
+RUN git clone --branch "${MUDUO_REF}" --depth 1 https://github.com/chenshuo/muduo.git /tmp/muduo \
+    && sed -i '/^ *-Werror *$/d' /tmp/muduo/CMakeLists.txt \
+    && cmake -S /tmp/muduo -B /tmp/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+        -DMUDUO_BUILD_EXAMPLES=OFF -DCMAKE_INSTALL_PREFIX=/usr/local \
+    && cmake --build /tmp/build -j 4 --target install \
+    && rm -rf /tmp/muduo /tmp/build
+WORKDIR /src

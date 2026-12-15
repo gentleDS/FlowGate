@@ -1,0 +1,54 @@
+"""Loopback-only HTTP fixture. All payloads are synthetic, no model calls."""
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+class ModelHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.headers.get("Authorization") != "Bearer mock-upstream":
+            self.send_error(403)
+            return
+        if data.get("stream"):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            self.chunk(b"data: hel")
+            self.chunk(b"lo\n\n")
+            if data.get("truncate"):
+                self.close_connection = True
+                return
+            # The test intentionally withholds the rest until the client sees event one.
+            self.server.release.wait(timeout=6)
+            self.chunk(b"data: [DONE]\n\n")
+            self.chunk(b"")
+            return
+        payload = json.dumps({"echo": data, "port": self.client_address[1]}).encode()
+        self.send_response(data.get("status", 200))
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def chunk(self, value):
+        self.wfile.write(b"%x\r\n" % len(value) + value + b"\r\n")
+        self.wfile.flush()
+
+
+class ModelServer(ThreadingHTTPServer):
+    def __init__(self, port=0):
+        super().__init__(("127.0.0.1", port), ModelHandler)
+        self.release = threading.Event()
+
+
+if __name__ == "__main__":
+    server = ModelServer(9001)
+    server.release.set()
+    server.serve_forever()

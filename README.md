@@ -3,5 +3,27 @@
 给在线对话和后台研究任务共享的 HTTP 上游设置并发边界。重点是 C++ 网络、调度及可复现的故障测试。
 
 - [开发计划和各版本验收标准](docs/PLAN.md)
-- 首个里程碑为 v0.1。本地验证使用可控的模拟服务，无需真实密钥或 GPU。
+- [v0.1.0 单机网关、调度器和测试记录](docs/releases/v0.1/README.md)
 - RPC 控制面和 Redis 集群级配额列在后续里程碑。
+
+## 从源码验证
+
+在仓库根目录使用 Docker Desktop 的 Linux 引擎。测试环境不需要真实模型、密钥或 GPU。
+
+```powershell
+docker build -t flowgate-dev:local -f deploy/Dockerfile.dev .
+docker run --rm --network none -v "${PWD}:/src:ro" flowgate-dev:local sh scripts/check.sh
+```
+
+## 手动试用
+
+在同一 Linux 环境中运行。容器内可执行 `sh scripts/check.sh` 生成下方可执行文件。默认监听 127.0.0.1:8080，固定上游为 127.0.0.1:9001。下面的字符串仅用于模拟服务。
+
+```sh
+python3 tests/mock_server.py &
+FG_CHAT_KEY=chat FG_BATCH_KEY=batch FG_UPSTREAM_KEY=mock-upstream /tmp/flowgate-build/flowgate &
+curl -N http://127.0.0.1:8080/v1/chat/completions -H 'Authorization: Bearer chat' \
+  -H 'Content-Type: application/json' -d '{"stream":true}'
+```
+
+服务仅透传同协议请求，`FG_UPSTREAM` 指定完整 HTTP(S) 端点，`FG_UPSTREAM_KEY` 由服务端注入。两个应用密钥必须非空且不同。请勿在仓库、日志或命令历史中放置生产凭据。
