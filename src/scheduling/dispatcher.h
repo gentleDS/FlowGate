@@ -17,6 +17,7 @@ struct Limits {
     std::size_t waitingPerLane = 16;
     std::size_t batchConcurrency = 3;
     std::size_t interactiveWeight = 3;
+    bool fifoBaseline = false;
 };
 
 // 两组队列共用固定工作线程。每个 Job 只在一个工作线程执行，

@@ -247,7 +247,9 @@ int main() {
         muduo::net::TcpServer server(&loop, muduo::net::InetAddress(config.listenPort, true),
                                      "FlowGate");
         flowgate::control::RouteTable routes(config.upstreams.size());
-        flowgate::Dispatcher dispatcher({});
+        flowgate::Limits limits;
+        limits.fifoBaseline = setting("FG_BENCH_FIFO") == "1";
+        flowgate::Dispatcher dispatcher(limits);
         std::shared_ptr<flowgate::control::Link> control;
         auto changeEndpoint = [&](uint16_t port) {
             control.reset();

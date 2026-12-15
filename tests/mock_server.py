@@ -1,6 +1,7 @@
 """Loopback-only HTTP fixture. All payloads are synthetic, no model calls."""
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
@@ -16,6 +17,8 @@ class ModelHandler(BaseHTTPRequestHandler):
             self.send_error(403)
             return
         if data.get("stream"):
+            if data.get("bench"):
+                time.sleep(0.15 if data["bench"] == "batch" else 0.015)
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Transfer-Encoding", "chunked")
@@ -26,7 +29,7 @@ class ModelHandler(BaseHTTPRequestHandler):
                 self.close_connection = True
                 return
             # The test intentionally withholds the rest until the client sees event one.
-            if not data.get("include_usage"):
+            if not data.get("include_usage") and not data.get("bench"):
                 self.server.release.wait(timeout=6)
             if data.get("include_usage"):
                 self.chunk(b'data: {"usage":{"total_')
@@ -51,6 +54,7 @@ class ModelHandler(BaseHTTPRequestHandler):
 
 
 class ModelServer(ThreadingHTTPServer):
+    request_queue_size = 64
     def __init__(self, port=0):
         super().__init__(("127.0.0.1", port), ModelHandler)
         self.release = threading.Event()

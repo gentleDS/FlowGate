@@ -29,6 +29,10 @@ Dispatcher::~Dispatcher() {
 }
 
 bool Dispatcher::submit(Lane lane, Job job) {
+    // 压测对照使用单一 FIFO 队列；调用方仍持有原始租户身份，配额不变。
+    if (limits_.fifoBaseline) {
+        lane = Lane::Interactive;
+    }
     {
         std::lock_guard lock(mutex_);
         auto &pending = lane == Lane::Interactive ? interactive_ : batch_;

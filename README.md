@@ -1,6 +1,16 @@
-# FlowGate
+# FlowGate · 分布式大模型 API 网关与请求调度系统
 
 给在线对话和后台研究任务共享的 HTTP 上游设置并发边界。重点是 C++ 网络、调度及可复现的故障测试。
+
+**当前版本 v0.5.0** · [混合负载结果、复现和交接清单](docs/releases/v0.5/README.md) · [原始数据](docs/releases/v0.5/mixed.csv)
+
+| 入口 | 工作内容 |
+|---|---|
+| flowgate | Muduo 接入 → 应用凭据 → 有界队列 → 可选 Redis 配额 → 工作线程复用上游连接 → SSE 分块转发 |
+| flow-controller | Krpc 状态上报与版本化路由下发，可通过 ZooKeeper 注册本地控制端 |
+| flowbench | 真实 HTTP 请求回放，比较在线与批量任务的首事件等待 |
+
+首版系列在单机多进程验证，默认使用本地模拟模型。测试记录与计划分开维护。
 
 - [开发计划和各版本验收标准](docs/PLAN.md)
 - [v0.1.0 单机网关、调度器和测试记录](docs/releases/v0.1/README.md)
