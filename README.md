@@ -4,7 +4,8 @@
 
 - [开发计划和各版本验收标准](docs/PLAN.md)
 - [v0.1.0 单机网关、调度器和测试记录](docs/releases/v0.1/README.md)
-- RPC 控制面和 Redis 集群级配额列在后续里程碑。
+- [v0.2.0 Krpc 控制链路与路由快照](docs/releases/v0.2/README.md)
+- [源码复用记录](NOTICE.md)
 
 ## 从源码验证
 

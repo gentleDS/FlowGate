@@ -1,3 +1,4 @@
+#include "control/link.h"
 #include "http/downstream.h"
 #include "http/relay.h"
 #include "scheduling/dispatcher.h"
@@ -7,6 +8,7 @@
 #include <muduo/net/EventLoop.h>
 #include <muduo/net/TcpServer.h>
 
+#include <charconv>
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
@@ -25,11 +27,32 @@ std::string setting(const char *name, std::string fallback = {}) {
 }
 
 struct Configuration {
-    flowgate::http::Upstream upstream{
-        setting("FG_UPSTREAM", "http://127.0.0.1:9001/v1/chat/completions"),
-        setting("FG_UPSTREAM_KEY")};
+    std::vector<flowgate::http::Upstream> upstreams{
+        {setting("FG_UPSTREAM", "http://127.0.0.1:9001/v1/chat/completions"),
+         setting("FG_UPSTREAM_KEY")}};
     std::string interactive = setting("FG_CHAT_KEY");
     std::string batch = setting("FG_BATCH_KEY");
+    std::string node = setting("FG_NODE", "local");
+    uint16_t controller = 0;
+
+    bool load() {
+        if (auto backup = setting("FG_BACKUP"); !backup.empty()) {
+            upstreams.push_back({backup, setting("FG_BACKUP_KEY")});
+        }
+        auto port = setting("FG_CONTROL_PORT", "0");
+        const char *end = port.data() + port.size();
+        auto parsed = std::from_chars(port.data(), end, controller);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || node.empty() || node.size() > 64 ||
+            node.find_first_of("\r\n") != std::string::npos) {
+            return false;
+        }
+        for (const auto &upstream : upstreams) {
+            if (upstream.bearer.find_first_of("\r\n") != std::string::npos) {
+                return false;
+            }
+        }
+        return !interactive.empty() && !batch.empty() && interactive != batch;
+    }
 
     std::optional<flowgate::Lane> identify(const http::fields &fields) const {
         if (fields.count(http::field::authorization) != 1) {
@@ -91,7 +114,7 @@ void connectionChanged(const TcpConnectionPtr &conn) {
 }
 
 void onRequest(const TcpConnectionPtr &conn, muduo::net::Buffer *input, const Configuration &config,
-               flowgate::Dispatcher &dispatcher) {
+               flowgate::Dispatcher &dispatcher, flowgate::control::RouteTable &routes) {
     auto session = boost::any_cast<SessionPtr>(conn->getContext());
     if (session->dispatched) {
         input->retrieveAll();
@@ -121,14 +144,24 @@ void onRequest(const TcpConnectionPtr &conn, muduo::net::Buffer *input, const Co
     const auto deadline = Clock::now() + 30s;
     bool accepted =
         dispatcher.submit(*lane, [output = session->output, body = std::move(request.body()),
-                                  upstream = config.upstream, deadline] {
+                                  &config, &routes, deadline] {
             flowgate::http::Output sink{
                 [output](std::string_view chunk) { return output->write(chunk); },
                 [output] { return output->cancelled(); }};
             const auto remaining =
                 std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now());
             try {
-                output->finish(flowgate::http::relay(upstream, body, sink, remaining));
+                if (auto index = routes.pick()) {
+                    auto result =
+                        flowgate::http::relay(config.upstreams[*index], body, sink, remaining);
+                    if (result.upstreamFailed) {
+                        routes.isolate(*index);
+                    }
+                    output->finish(result.complete);
+                } else {
+                    output->finish(
+                        output->write(flowgate::http::errorResponse(503, "no healthy upstream")));
+                }
             } catch (const std::exception &) {
                 output->finish(false);
             }
@@ -140,10 +173,9 @@ void onRequest(const TcpConnectionPtr &conn, muduo::net::Buffer *input, const Co
 } // namespace
 
 int main() {
-    const Configuration config;
-    if (config.interactive.empty() || config.batch.empty() || config.interactive == config.batch ||
-        config.upstream.bearer.find_first_of("\r\n") != std::string::npos) {
-        std::cerr << "Set distinct FG_CHAT_KEY and FG_BATCH_KEY and a valid upstream key\n";
+    Configuration config;
+    if (!config.load()) {
+        std::cerr << "Invalid keys, node name or control port\n";
         return 2;
     }
     if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
@@ -152,12 +184,18 @@ int main() {
     {
         muduo::net::EventLoop loop;
         muduo::net::TcpServer server(&loop, muduo::net::InetAddress(8080, true), "FlowGate");
+        flowgate::control::RouteTable routes(config.upstreams.size());
         flowgate::Dispatcher dispatcher({});
+        std::optional<flowgate::control::Link> control;
+        if (config.controller) {
+            control.emplace(&loop, config.controller, config.node, dispatcher, routes);
+            control->start();
+        }
         server.setThreadNum(2);
         server.setConnectionCallback(connectionChanged);
         server.setMessageCallback(
             [&](const TcpConnectionPtr &conn, muduo::net::Buffer *input, muduo::Timestamp) {
-                onRequest(conn, input, config, dispatcher);
+                onRequest(conn, input, config, dispatcher, routes);
             });
         server.start();
         loop.loop();

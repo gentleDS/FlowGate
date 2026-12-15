@@ -1,6 +1,5 @@
 #pragma once
 
-#include <array>
 #include <condition_variable>
 #include <cstddef>
 #include <deque>
@@ -34,6 +33,11 @@ class Dispatcher {
 
     // 不等待空位。返回 false 表示该队列已满或正在停机。
     bool submit(Lane lane, Job job);
+    struct Stats {
+        std::size_t waiting;
+        std::size_t active;
+    };
+    Stats stats() const;
 
   private:
     bool ready() const;
@@ -42,7 +46,8 @@ class Dispatcher {
 
     const Limits limits_;
     // 队列、计数器、轮次均由同一把锁保护，选队和占用名额不可分割。
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
+    std::size_t active_ = 0;
     std::condition_variable_any changed_;
     std::deque<Job> interactive_;
     std::deque<Job> batch_;

@@ -30,7 +30,8 @@ class ModelHandler(BaseHTTPRequestHandler):
             self.chunk(b"data: [DONE]\n\n")
             self.chunk(b"")
             return
-        payload = json.dumps({"echo": data, "port": self.client_address[1]}).encode()
+        payload = json.dumps({"echo": data, "port": self.client_address[1],
+                              "replica": self.server.server_port}).encode()
         self.send_response(data.get("status", 200))
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))

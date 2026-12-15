@@ -41,6 +41,11 @@ bool Dispatcher::submit(Lane lane, Job job) {
     return true;
 }
 
+Dispatcher::Stats Dispatcher::stats() const {
+    std::lock_guard lock(mutex_);
+    return {interactive_.size() + batch_.size(), active_};
+}
+
 bool Dispatcher::ready() const {
     return !interactive_.empty() || (!batch_.empty() && activeBatch_ < limits_.batchConcurrency);
 }
@@ -70,6 +75,7 @@ void Dispatcher::work(std::stop_token stop) {
         auto &pending = lane == Lane::Interactive ? interactive_ : batch_;
         Job job = std::move(pending.front());
         pending.pop_front();
+        ++active_;
         if (lane == Lane::Batch) {
             ++activeBatch_;
         }
@@ -82,11 +88,10 @@ void Dispatcher::work(std::stop_token stop) {
             // 单个任务异常不应终止线程池，网关任务自行向请求方返回错误。
             std::fputs("flowgate: unhandled worker exception\n", stderr);
         }
+        lock.lock();
+        --active_;
         if (lane == Lane::Batch) {
-            {
-                std::lock_guard guard(mutex_);
-                --activeBatch_;
-            }
+            --activeBatch_;
             changed_.notify_one();
         }
     }

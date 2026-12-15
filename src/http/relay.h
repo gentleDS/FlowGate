@@ -18,10 +18,13 @@ struct Output {
     std::function<bool()> cancelled;
 };
 
-// 在工作线程运行。返回 true 表示已经发出完整的 HTTP 消息，包括网关错误。
-// 返回 false 时消息可能已部分发送，调用方必须关闭连接，不能拼接新的响应。
-bool relay(const Upstream &upstream, const std::string &body, const Output &output,
-           std::chrono::milliseconds timeout);
+struct Result {
+    bool complete; // 已发送完整 HTTP 消息（含网关错误）。否则关闭连接，禁止拼接新响应。
+    bool upstreamFailed; // 客户端主动取消不应隔离上游。
+};
+
+Result relay(const Upstream &upstream, const std::string &body, const Output &output,
+             std::chrono::milliseconds timeout);
 
 std::string errorResponse(int status, std::string_view reason);
 

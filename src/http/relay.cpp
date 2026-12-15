@@ -84,20 +84,20 @@ std::string errorResponse(int status, std::string_view reason) {
            std::to_string(body.size()) + "\r\n\r\n" + body;
 }
 
-bool relay(const Upstream &upstream, const std::string &body, const Output &output,
-           std::chrono::milliseconds timeout) {
+Result relay(const Upstream &upstream, const std::string &body, const Output &output,
+             std::chrono::milliseconds timeout) {
     if (output.cancelled()) {
-        return false;
+        return {false, false};
     }
     if (timeout.count() <= 0) {
-        return output.write(errorResponse(504, "queue timeout"));
+        return {output.write(errorResponse(504, "queue timeout")), false};
     }
     // 一个线程只操作自己的 easy handle。reset 清理请求参数，保留该线程的连接缓存。
     thread_local std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> client(curl_easy_init(),
                                                                             curl_easy_cleanup);
     auto *handle = client.get();
     if (!handle) {
-        return output.write(errorResponse(503, "upstream unavailable"));
+        return {output.write(errorResponse(503, "upstream unavailable")), false};
     }
     curl_easy_reset(handle);
     Headers headers;
@@ -123,13 +123,16 @@ bool relay(const Upstream &upstream, const std::string &body, const Output &outp
     curl_easy_setopt(handle, CURLOPT_NOPROGRESS, 0L);
     const auto code = curl_easy_perform(handle);
     if (code == CURLE_OK) {
-        return exchange.send({}); // 仅完整响应才有 HTTP chunked 终止块。
+        long status = 0;
+        curl_easy_getinfo(handle, CURLINFO_RESPONSE_CODE, &status);
+        return {exchange.send({}), status >= 500}; // 仅完整响应才有 HTTP chunked 终止块。
     }
     if (exchange.started || output.cancelled()) {
-        return false;
+        return {false, !output.cancelled() && code != CURLE_WRITE_ERROR};
     }
-    return output.write(code == CURLE_OPERATION_TIMEDOUT ? errorResponse(504, "upstream timeout")
-                                                         : errorResponse(502, "upstream error"));
+    return {output.write(code == CURLE_OPERATION_TIMEDOUT ? errorResponse(504, "upstream timeout")
+                                                          : errorResponse(502, "upstream error")),
+            true};
 }
 
 } // namespace flowgate::http

@@ -1,0 +1,14 @@
+syntax = "proto3";
+package flowgate.rpc;
+
+message Report {
+  string node = 1;
+  uint32 active = 2;
+  uint32 waiting = 3;
+}
+
+// 只分发预配置上游的编号，控制端不能指定携带密钥的任意新 URL。
+message Routes {
+  uint64 revision = 1;
+  repeated uint32 indices = 2;
+}
