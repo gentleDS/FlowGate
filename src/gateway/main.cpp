@@ -1,5 +1,4 @@
-#include "control/link.h"
-#include "control/registry.h"
+#include "control/plane.h"
 #include "gateway/config.h"
 #include "gateway/metrics.h"
 #include "http/downstream.h"
@@ -279,31 +278,10 @@ int main() {
         Service service{config, dispatcher, routes};
         muduo::net::TcpServer server(
             &loop, muduo::net::InetAddress(config.listenPort, !config.listenAll), "FlowGate");
-        std::shared_ptr<flowgate::control::Link> control;
-        auto changeEndpoint = [&](uint16_t port) {
-            control.reset();
-            if (port) {
-                control = std::make_shared<flowgate::control::Link>(&loop, port, config.node,
-                                                                    dispatcher, routes);
-                control->start();
-            }
-        };
-        auto zk = setting("FG_ZOOKEEPER");
-#ifdef FLOWGATE_ZK
-        std::optional<flowgate::control::Registry> discovery;
-        if (!zk.empty()) {
-            discovery.emplace(zk, 0, [&](uint16_t port) {
-                loop.queueInLoop([&, port] { changeEndpoint(port); });
-            });
-        }
-#else
-        if (!zk.empty()) {
+        flowgate::control::Plane plane(loop, config.node, dispatcher, routes);
+        if (!plane.start(setting("FG_ZOOKEEPER"), config.controllers)) {
             std::cerr << "rebuild with FLOWGATE_ZK enabled\n";
             return 2;
-        }
-#endif
-        if (zk.empty()) {
-            changeEndpoint(config.controller);
         }
         server.setThreadNum(config.ioThreads);
         server.setConnectionCallback(

@@ -2,15 +2,15 @@
 
 面向在线对话、Agent 和离线批处理的 C++20 网关。多个应用使用独立密钥共享模型上游，按应用控制并发、排队和请求预算，支持 HTTP/1.1 与 SSE。
 
-**当前版本 v0.10.0** · [跨网关并发限制与名额回收](docs/releases/v0.10/README.md)
+**当前版本 v0.11.0** · [多控制端同步与跨容器服务发现](docs/releases/v0.11/README.md)
 
 | 入口 | 工作内容 |
 |---|---|
 | flowgate | Muduo 接入 → 应用凭据 → 有界队列 → 可选 Redis 配额 → 工作线程复用上游连接 → SSE 分块转发 |
-| flow-controller | Krpc 状态上报与版本化路由下发，可通过 ZooKeeper 注册本地控制端 |
+| flow-controller | Krpc 状态上报与版本化路由下发，支持 ZooKeeper 发现、多控制端连接和热更新 |
 | flowbench | 真实 HTTP 请求回放，比较在线与批量任务的首事件等待 |
 
-首版系列在单机多进程验证，默认使用本地模拟模型。测试记录与计划分开维护。
+项目在单机多进程和独立容器网络下验证，默认使用可控模拟上游。生产容量与真实模型首字延迟尚未测定。
 
 - [开发计划和各版本验收标准](docs/PLAN.md)
 - [v0.1.0 单机网关、调度器和测试记录](docs/releases/v0.1/README.md)
@@ -23,6 +23,7 @@
 - [v0.8.0 RPC 路由热更新与故障恢复](docs/releases/v0.8/README.md)
 - [v0.9.0 应用级并发隔离与共享配额](docs/releases/v0.9/README.md)
 - [v0.10.0 跨网关并发限制与名额回收](docs/releases/v0.10/README.md)
+- [v0.11.0 多控制端同步与跨容器服务发现](docs/releases/v0.11/README.md)
 - [源码复用记录](NOTICE.md)
 
 ## 从源码验证
@@ -40,6 +41,8 @@ docker run --rm --network none -v "${PWD}:/src:ro" flowgate-dev:local sh scripts
 docker build -t flowgate-integration:local -f deploy/Dockerfile.integration .
 ./scripts/integration.ps1
 ```
+
+跨容器控制端切换与远程 Redis 验证可运行 `python tests/network_test.py`。详见 [网络配置和使用边界](docs/releases/v0.11/README.md)。
 
 ## 手动试用
 

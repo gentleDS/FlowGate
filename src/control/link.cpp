@@ -6,9 +6,9 @@
 
 namespace flowgate::control {
 
-Link::Link(muduo::net::EventLoop *loop, uint16_t port, std::string node,
+Link::Link(muduo::net::EventLoop *loop, const Endpoint &peer, std::string node,
            const Dispatcher &dispatcher, RouteTable &routes)
-    : loop_(loop), client_(loop, muduo::net::InetAddress(port, true), "control"),
+    : loop_(loop), client_(loop, muduo::net::InetAddress(peer.ip, peer.port), "control"),
       node_(std::move(node)), dispatcher_(dispatcher), routes_(routes) {}
 
 Link::~Link() {

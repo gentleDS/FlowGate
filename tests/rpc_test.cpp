@@ -1,3 +1,4 @@
+#include "control/endpoint.h"
 #include "control/routes.h"
 #include "rpc/frame.h"
 #include "rpc/pending.h"
@@ -35,6 +36,14 @@ int main() {
         check(decode(bytes, frame) == Result::Invalid);
     }
 
+    using flowgate::control::parsePeers;
+    for (auto invalid : {"", "127.0.0.1:0", "127.0.0.1:1,", "bad:1234", "127.0.0.1:65536",
+                         "0.0.0.0:123", "127.0.0.1:1,127.0.0.1:1"}) {
+        check(!parsePeers(invalid));
+    }
+    auto peers = parsePeers("127.0.0.1:1,10.0.0.7:9010");
+    check(peers && peers->size() == 2 && peers->front().name() == "1" &&
+          peers->back().name() == "10.0.0.7:9010");
     Pending calls;
     std::string order;
     auto record = [&](Pending::Reply response) { order += response.value_or("-"); };

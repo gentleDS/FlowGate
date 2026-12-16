@@ -1,4 +1,5 @@
 #pragma once
+#include "control/endpoint.h"
 #include "http/relay.h"
 #include "quota/budget.h"
 #include "scheduling/dispatcher.h"
@@ -24,7 +25,7 @@ struct Configuration {
     std::vector<Application> applications;
     std::vector<http::Upstream> upstreams;
     std::string node;
-    uint16_t controller = 0;
+    control::Endpoints controllers;
     uint16_t listenPort = 8080;
     bool listenAll = false;
     int ioThreads = 2;

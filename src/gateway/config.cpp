@@ -128,12 +128,22 @@ bool Configuration::load() {
             return false;
         }
     }
+    uint16_t controller = 0;
     auto port = setting("FG_CONTROL_PORT", "0");
     const char *end = port.data() + port.size();
     auto parsed = std::from_chars(port.data(), end, controller);
     if (parsed.ec != std::errc{} || parsed.ptr != end || node.empty() || node.size() > 64 ||
         node.find_first_of("\r\n") != std::string::npos) {
         return false;
+    }
+    if (auto *raw = std::getenv("FG_CONTROL_PEERS")) {
+        auto peers = control::parsePeers(raw);
+        if (controller || !peers) {
+            return false;
+        }
+        controllers = std::move(*peers);
+    } else if (controller && setting("FG_ZOOKEEPER").empty()) {
+        controllers.push_back({"127.0.0.1", controller});
     }
     for (const auto &upstream : upstreams) {
         if (!validEndpoint(upstream.endpoint)) {

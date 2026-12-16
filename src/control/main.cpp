@@ -12,6 +12,7 @@
 #include <muduo/net/EventLoop.h>
 #include <muduo/net/TcpServer.h>
 #include <sstream>
+#include <unordered_set>
 
 namespace {
 using namespace flowgate::rpc;
@@ -107,6 +108,29 @@ int main(int argc, char **argv) {
             routes.add_indices(index);
         }
     }
+    using namespace flowgate::control;
+    Endpoint local{"127.0.0.1", static_cast<uint16_t>(port)};
+    if (const char *bind = std::getenv("FG_CONTROL_BIND")) {
+        local.ip = bind;
+    }
+    std::unordered_set<std::string> gateways;
+    if (const char *raw = std::getenv("FG_GATEWAY_IPS")) {
+        std::istringstream input(raw);
+        std::string ip;
+        while (std::getline(input, ip, ',')) {
+            if (!validAddress(ip) || !gateways.insert(ip).second) {
+                std::cerr << "invalid FG_GATEWAY_IPS\n";
+                return 2;
+            }
+        }
+        if (gateways.empty() || std::string_view(raw).ends_with(',')) {
+            return 2;
+        }
+    }
+    if (!validAddress(local.ip) || (local.ip != "127.0.0.1" && gateways.empty())) {
+        std::cerr << "invalid FG_CONTROL_BIND or missing FG_GATEWAY_IPS\n";
+        return 2;
+    }
     muduo::net::EventLoop loop;
     auto snapshot = routes.SerializeAsString();
     if (fromFile) {
@@ -124,14 +148,36 @@ int main(int argc, char **argv) {
             }
         });
     }
-    muduo::net::TcpServer server(&loop, muduo::net::InetAddress(port, true), "controller");
-    server.setMessageCallback(
-        [&snapshot](const auto &conn, auto *input, auto) { handle(conn, input, snapshot); });
+    muduo::net::TcpServer server(&loop, muduo::net::InetAddress(local.ip, local.port),
+                                 "controller");
+    server.setConnectionCallback([&gateways](const auto &conn) {
+        if (!conn->connected()) {
+            return;
+        }
+        if (!gateways.empty() && !gateways.contains(conn->peerAddress().toIp())) {
+            conn->forceClose();
+            return;
+        }
+        // forceClose 异步执行。只有通过来源检查的连接才能进入解帧逻辑。
+        conn->setContext(true);
+    });
+    server.setMessageCallback([&snapshot](const auto &conn, auto *input, auto) {
+        if (!conn->getContext().empty()) {
+            handle(conn, input, snapshot);
+        }
+    });
+    const auto *hosts = std::getenv("FG_ZOOKEEPER");
+#ifndef FLOWGATE_ZK
+    if (hosts && *hosts) {
+        std::cerr << "rebuild with FLOWGATE_ZK enabled\n";
+        return 2;
+    }
+#endif
     server.start();
 #ifdef FLOWGATE_ZK
-    std::optional<flowgate::control::Registry> registry;
-    if (auto *hosts = std::getenv("FG_ZOOKEEPER"); hosts && *hosts) {
-        registry.emplace(hosts, port);
+    std::optional<Registry> registry;
+    if (hosts && *hosts) {
+        registry.emplace(hosts, local);
     }
 #endif
     loop.loop();

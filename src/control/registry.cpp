@@ -26,29 +26,47 @@ bool createNode(zhandle_t *zk, const std::string &path, int flags) {
     return code == ZOK || code == ZNODEEXISTS;
 }
 
-std::optional<uint16_t> discover(zhandle_t *zk) {
+std::optional<Endpoints> discover(zhandle_t *zk, const Endpoints &allowed) {
     String_vector nodes{};
     if (zoo_get_children(zk, kRoot, 0, &nodes) != ZOK) {
         return std::nullopt;
     }
-    // 只允许回环网络的数字端口，稳定选择最小端口；目录为空表示暂无控制端。
-    uint16_t port = 0;
-    for (int i = 0; i < nodes.count; ++i) {
-        const std::string_view name(nodes.data[i]);
-        uint16_t next = 0;
-        const auto end = name.data() + name.size();
-        const auto parsed = std::from_chars(name.data(), end, next);
-        if (parsed.ec == std::errc{} && parsed.ptr == end && next && (!port || next < port)) {
-            port = next;
+    // ZooKeeper 只报告存活状态。远程地址必须来自网关本地配置，不能由节点名指定。
+    Endpoints live;
+    if (!allowed.empty()) {
+        for (const auto &peer : allowed) {
+            const auto name = peer.name();
+            for (int i = 0; i < nodes.count; ++i) {
+                if (nodes.data[i] == name) {
+                    live.push_back(peer);
+                    break;
+                }
+            }
+        }
+    } else {
+        // 兼容旧版本机发现，仅选择最小的数字端口。
+        uint16_t port = 0;
+        for (int i = 0; i < nodes.count; ++i) {
+            const std::string_view name(nodes.data[i]);
+            uint16_t next = 0;
+            const auto end = name.data() + name.size();
+            const auto parsed = std::from_chars(name.data(), end, next);
+            if (parsed.ec == std::errc{} && parsed.ptr == end && next && (!port || next < port)) {
+                port = next;
+            }
+        }
+        if (port) {
+            live.push_back({"127.0.0.1", port});
         }
     }
     deallocate_String_vector(&nodes);
-    return port;
+    return live;
 }
 
-void refresh(std::stop_token stop, std::string hosts, uint16_t port, Registry::Notify notify) {
+void refresh(std::stop_token stop, std::string hosts, Endpoint local, Endpoints allowed,
+             Registry::Notify notify) {
     Handle zk(nullptr, zookeeper_close);
-    uint16_t current = 0;
+    Endpoints current;
     while (!stop.stop_requested()) {
         if (!zk || is_unrecoverable(zk.get())) {
             zk.reset(zookeeper_init(hosts.c_str(), onSession, 5000, nullptr, nullptr, 0));
@@ -57,12 +75,12 @@ void refresh(std::stop_token stop, std::string hosts, uint16_t port, Registry::N
             if (zoo_exists(zk.get(), kRoot, 0, nullptr) == ZNONODE) {
                 createNode(zk.get(), kRoot, 0);
             }
-            if (port) {
-                const auto path = std::string(kRoot) + "/" + std::to_string(port);
+            if (local.port) {
+                const auto path = std::string(kRoot) + "/" + local.name();
                 if (zoo_exists(zk.get(), path.c_str(), 0, nullptr) == ZNONODE) {
                     createNode(zk.get(), path, ZOO_EPHEMERAL);
                 }
-            } else if (auto found = discover(zk.get()); found && *found != current) {
+            } else if (auto found = discover(zk.get(), allowed); found && *found != current) {
                 current = *found;
                 notify(current);
             }
@@ -72,11 +90,20 @@ void refresh(std::stop_token stop, std::string hosts, uint16_t port, Registry::N
 }
 } // namespace
 
-Registry::Registry(std::string hosts, uint16_t port, Notify notify) {
-    if (!port && !notify) {
+Registry::Registry(std::string hosts, Endpoint local) {
+    if (!local.port) {
+        throw std::invalid_argument("registration requires a port");
+    }
+    zoo_set_debug_level(ZOO_LOG_LEVEL_ERROR);
+    worker_ = std::jthread(refresh, std::move(hosts), std::move(local), Endpoints{}, Notify{});
+}
+
+Registry::Registry(std::string hosts, Endpoints allowed, Notify notify) {
+    if (!notify) {
         throw std::invalid_argument("discovery requires a callback");
     }
     zoo_set_debug_level(ZOO_LOG_LEVEL_ERROR);
-    worker_ = std::jthread(refresh, std::move(hosts), port, std::move(notify));
+    worker_ =
+        std::jthread(refresh, std::move(hosts), Endpoint{}, std::move(allowed), std::move(notify));
 }
 } // namespace flowgate::control
