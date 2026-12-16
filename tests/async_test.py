@@ -57,6 +57,14 @@ def main():
         model.release.set()
         for stream in streams[1:]:
             assert stream.read() == b"data: [DONE]\n\n"
+        start(8083, FG_HEALTH_PATH="/health")
+        model.healthy.clear()
+        def healthy(status):
+            with request({}, port=8083) as response:
+                return response.status == status
+        wait_for(lambda: healthy(503))
+        model.healthy.set()
+        wait_for(lambda: healthy(200))
         print("one worker, eight concurrent streams, isolation, cancellation and deadlines passed")
 
 

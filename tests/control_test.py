@@ -73,7 +73,8 @@ def main():
         route_file.write_text("1 1")
         controller = run_process(stack, [controller_bin, port, "--routes", str(route_file)],
                                  stdout=record, stderr=record, env=env)
-        run_process(stack, [gateway], env=env)
+        cache = logs.with_name("routes.cache")
+        one = run_process(stack, [gateway], env=dict(env, FG_ROUTE_CACHE=str(cache)))
         run_process(stack, [gateway], env=dict(env, FG_NODE="other", FG_PORT="8081"))
         wait_for(lambda: get_replica() == second and get_replica(8081) == second, 12)
         assert "node=local active=" in logs.read_text()
@@ -94,6 +95,11 @@ def main():
         controller.terminate()
         controller.wait(3)
         assert get_replica() == second, "lost cached snapshot"
+        wait_for(lambda: cache.exists() and cache.read_bytes().split(b"\n", 1)[1].startswith(b"\x08\x03"))
+        one.terminate()
+        one.wait(3)
+        run_process(stack, [gateway], env=dict(env, FG_ROUTE_CACHE=str(cache)))
+        wait_for(lambda: get_replica() == second)
         new_port = str(unused_port()) if use_zk else port
         run_process(stack, [controller_bin, new_port, "4", "0"], env=env)
         wait_for(lambda: get_replica() == first and get_replica(8081) == first, 15)

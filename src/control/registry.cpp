@@ -5,7 +5,9 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <zookeeper/zookeeper.h>
@@ -16,8 +18,18 @@ using namespace std::chrono_literals;
 constexpr char kRoot[] = "/flowgate-local-control";
 using Handle = std::unique_ptr<zhandle_t, decltype(&zookeeper_close)>;
 
-void onSession(zhandle_t *, int, int, const char *, void *) {
-    // 回调线程不做同步 I/O，专用线程通过 zoo_state 检查会话。
+struct Events {
+    std::mutex mutex;
+    std::condition_variable_any changed;
+    bool pending = false;
+};
+
+// ZooKeeper 回调线程只合并通知。刷新及一次性 Watch 的重新注册由专用线程完成。
+void onSession(zhandle_t *, int, int, const char *, void *context) {
+    auto &events = *static_cast<Events *>(context);
+    std::lock_guard lock(events.mutex);
+    events.pending = true;
+    events.changed.notify_one();
 }
 
 bool createNode(zhandle_t *zk, const std::string &path, int flags) {
@@ -28,7 +40,7 @@ bool createNode(zhandle_t *zk, const std::string &path, int flags) {
 
 std::optional<Endpoints> discover(zhandle_t *zk, const Endpoints &allowed) {
     String_vector nodes{};
-    if (zoo_get_children(zk, kRoot, 0, &nodes) != ZOK) {
+    if (zoo_get_children(zk, kRoot, 1, &nodes) != ZOK) {
         return std::nullopt;
     }
     // ZooKeeper 只报告存活状态。远程地址必须来自网关本地配置，不能由节点名指定。
@@ -65,27 +77,36 @@ std::optional<Endpoints> discover(zhandle_t *zk, const Endpoints &allowed) {
 
 void refresh(std::stop_token stop, std::string hosts, Endpoint local, Endpoints allowed,
              Registry::Notify notify) {
+    Events events; // 先构造后销毁，保证 zookeeper_close 完成前回调上下文有效。
     Handle zk(nullptr, zookeeper_close);
     Endpoints current;
     while (!stop.stop_requested()) {
         if (!zk || is_unrecoverable(zk.get())) {
-            zk.reset(zookeeper_init(hosts.c_str(), onSession, 5000, nullptr, nullptr, 0));
+            zk.reset(zookeeper_init(hosts.c_str(), onSession, 5000, nullptr, &events, 0));
         }
+        bool watching = false;
         if (zk && zoo_state(zk.get()) == ZOO_CONNECTED_STATE) {
             if (zoo_exists(zk.get(), kRoot, 0, nullptr) == ZNONODE) {
                 createNode(zk.get(), kRoot, 0);
             }
             if (local.port) {
                 const auto path = std::string(kRoot) + "/" + local.name();
-                if (zoo_exists(zk.get(), path.c_str(), 0, nullptr) == ZNONODE) {
+                if (zoo_exists(zk.get(), path.c_str(), 1, nullptr) == ZNONODE) {
                     createNode(zk.get(), path, ZOO_EPHEMERAL);
                 }
-            } else if (auto found = discover(zk.get(), allowed); found && *found != current) {
-                current = *found;
-                notify(current);
+                watching = true;
+            } else if (auto found = discover(zk.get(), allowed)) {
+                watching = true;
+                if (*found != current) {
+                    current = *found;
+                    notify(current);
+                }
             }
         }
-        std::this_thread::sleep_for(500ms);
+        std::unique_lock lock(events.mutex);
+        events.changed.wait_for(lock, stop, watching ? 10000ms : 500ms,
+                                [&] { return events.pending; });
+        events.pending = false;
     }
 }
 } // namespace

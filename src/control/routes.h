@@ -19,6 +19,7 @@ class RouteTable {
         std::size_t weight = 0;
         unsigned failures = 0;
         bool probing = false;
+        unsigned probeFailures = 0;
         Clock::time_point retryAt{};
         uint64_t generation = 0;
     };
@@ -84,6 +85,31 @@ class RouteTable {
         return true;
     }
 
+    rpc::Routes snapshot() const {
+        std::lock_guard lock(mutex_);
+        rpc::Routes value;
+        value.set_revision(revision_);
+        for (auto index : routes_)
+            value.add_indices(index);
+        return value;
+    }
+
+    void health(std::size_t index, bool success) {
+        std::lock_guard lock(mutex_);
+        auto &state = states_.at(index);
+        state.probeFailures = success ? 0 : std::min(state.probeFailures + 1, 2u);
+    }
+
+    bool available() const {
+        std::lock_guard lock(mutex_);
+        for (auto index : routes_) {
+            const auto &state = states_[index];
+            if (state.probeFailures < 2 && !state.probing && state.retryAt <= Clock::now())
+                return true;
+        }
+        return false;
+    }
+
     uint64_t revision() const {
         std::lock_guard lock(mutex_);
         return revision_;
@@ -98,7 +124,7 @@ class RouteTable {
             if (!(allowed & (uint64_t{1} << routes_[pos])))
                 continue;
             const auto &candidate = states_[routes_[pos]];
-            if (candidate.probing || now < candidate.retryAt) {
+            if (candidate.probeFailures >= 2 || candidate.probing || now < candidate.retryAt) {
                 continue;
             }
             if (!selected) {

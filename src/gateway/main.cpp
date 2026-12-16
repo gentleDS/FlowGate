@@ -1,3 +1,4 @@
+#include "control/maintenance.h"
 #include "control/plane.h"
 #include "gateway/config.h"
 #include "gateway/metrics.h"
@@ -299,6 +300,12 @@ int main() {
     {
         muduo::net::EventLoop loop;
         flowgate::control::RouteTable routes(config.upstreams.size(), config.initialRoutes);
+        flowgate::control::Maintenance maintenance;
+        if (!maintenance.start(routes, config.upstreams, setting("FG_ROUTE_CACHE"),
+                               setting("FG_HEALTH_PATH"))) {
+            std::cerr << "invalid health path\n";
+            return 2;
+        }
         flowgate::http::Relay relay(config.timeouts, config.limits.capacity());
         flowgate::Dispatcher dispatcher(config.limits, config.schedulingLimits());
         Service service{config, dispatcher, routes, relay};
