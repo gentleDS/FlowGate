@@ -1,0 +1,20 @@
+FROM flowgate-integration:local AS build
+WORKDIR /src
+COPY CMakeLists.txt .
+COPY src src
+RUN cmake -G Ninja -S . -B /build -DFLOWGATE_REDIS=ON -DFLOWGATE_ZK=ON \
+        -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release \
+    && cmake --build /build -j4 --target flowgate flow-controller \
+    && mkdir -p /runtime/usr/local/bin \
+    && cp /build/flowgate /build/flow-controller /usr/bin/curl /runtime/usr/local/bin/ \
+    && ldd /runtime/usr/local/bin/* | awk '$3 ~ /^\// {print $3} $1 ~ /^\/.*ld-linux/ {print $1}' \
+        | sort -u | xargs cp -L --parents -t /runtime \
+    && cp --parents /etc/ssl/certs/ca-certificates.crt /etc/nsswitch.conf /runtime
+
+FROM scratch
+COPY --from=build /runtime /
+USER 65532:65532
+ENV FG_BIND=0.0.0.0
+EXPOSE 8080
+HEALTHCHECK --interval=10s --timeout=3s --retries=3 CMD ["/usr/local/bin/curl","--noproxy","*","-fsS","http://127.0.0.1:8080/readyz"]
+ENTRYPOINT ["/usr/local/bin/flowgate"]

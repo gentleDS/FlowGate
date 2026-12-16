@@ -12,8 +12,8 @@ constexpr std::size_t kLowWater = 64 * 1024;
 } // namespace
 
 Downstream::Downstream(const muduo::net::TcpConnectionPtr &connection, Resume resume,
-                       PressureStats &stats)
-    : resume_(std::move(resume)), stats_(stats), connection_(connection) {}
+                       PressureStats &stats, AccessLog &log)
+    : trace(log), resume_(std::move(resume)), stats_(stats), connection_(connection) {}
 
 bool Downstream::cancelled() const {
     std::lock_guard lock(mutex_);
@@ -21,6 +21,7 @@ bool Downstream::cancelled() const {
 }
 
 void Downstream::cancel() {
+    trace.finish(false);
     {
         std::lock_guard lock(mutex_);
         closed_ = true;
@@ -46,6 +47,11 @@ void Downstream::endPause(bool timeout, bool resumed) {
 
 Downstream::Status Downstream::tryWrite(std::string_view payload, bool final) {
     auto conn = connection_.lock();
+    std::string decorated;
+    if (payload.starts_with("HTTP/1.1 ")) {
+        decorated = trace.decorate(payload);
+        payload = decorated;
+    }
     if (!conn || payload.size() > kHighWater) {
         return Status::Closed;
     }
@@ -129,6 +135,7 @@ void Downstream::onProgress() {
 }
 
 void Downstream::finish(bool complete, bool reusable) {
+    trace.finish(complete);
     if (auto conn = connection_.lock()) {
         // 与 flush 在同一工作线程投递。只有终止块已经交给内核才允许解析下一条请求。
         conn->getLoop()->queueInLoop([self = shared_from_this(), conn, complete, reusable] {

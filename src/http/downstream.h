@@ -1,4 +1,5 @@
 #pragma once
+#include "http/trace.h"
 
 #include <muduo/net/TcpConnection.h>
 
@@ -25,7 +26,9 @@ struct PressureStats {
 class Downstream : public std::enable_shared_from_this<Downstream> {
   public:
     using Resume = std::function<void(const muduo::net::TcpConnectionPtr &)>;
-    Downstream(const muduo::net::TcpConnectionPtr &connection, Resume resume, PressureStats &stats);
+    Downstream(const muduo::net::TcpConnectionPtr &connection, Resume resume, PressureStats &stats,
+               AccessLog &log);
+    Trace trace;
     using Clock = std::chrono::steady_clock;
     enum class Status { Written, Paused, Closed };
     Status tryWrite(std::string_view payload, bool final = false);

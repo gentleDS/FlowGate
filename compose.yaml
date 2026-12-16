@@ -1,0 +1,29 @@
+services:
+  gateway:
+    image: flowgate:0.16.0
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.runtime
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 35s
+    ports:
+      - "127.0.0.1:${FG_HOST_PORT:-8080}:8080"
+    environment:
+      FG_UPSTREAM: "${FG_UPSTREAM:?Set FG_UPSTREAM to the full chat completions URL}"
+      FG_CHAT_KEY_FILE: /run/secrets/chat
+      FG_BATCH_KEY_FILE: /run/secrets/batch
+      FG_UPSTREAM_KEY_FILE: /run/secrets/upstream
+      FG_ACCESS_LOG: "1"
+      FG_MAX_INFLIGHT: "${FG_MAX_INFLIGHT:-16}"
+      FG_BATCH_CONCURRENCY: "${FG_BATCH_CONCURRENCY:-12}"
+    secrets: [chat, batch, upstream]
+
+secrets:
+  chat:
+    file: ./secrets/chat
+  batch:
+    file: ./secrets/batch
+  upstream:
+    file: ./secrets/upstream

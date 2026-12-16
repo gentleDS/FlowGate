@@ -14,10 +14,12 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstdlib>
 #include <iostream>
 #include <muduo/net/TimerId.h>
 #include <optional>
+#include <unordered_set>
 
 namespace {
 namespace http = boost::beast::http;
@@ -31,17 +33,17 @@ using flowgate::Dispatcher;
 using flowgate::gateway::Configuration;
 using flowgate::gateway::setting;
 
-void reject(const TcpConnectionPtr &conn, int status, std::string_view reason) {
-    conn->send(flowgate::http::errorResponse(status, reason));
-    conn->shutdown();
-    conn->forceCloseWithDelay(2);
+std::atomic_flag draining = ATOMIC_FLAG_INIT;
+void stop(int) {
+    draining.test_and_set();
 }
 
 // 每轮请求独立创建 Session，连接可复用。Session 只归所属 EventLoop 访问；
 // 跨线程传递独立的 body 与 Downstream，避免线程池持有解析器或 Muduo 输入缓冲区。
 struct Session {
-    Session(const TcpConnectionPtr &conn, Downstream::Resume resume, PressureStats &stats)
-        : output(std::make_shared<Downstream>(conn, std::move(resume), stats)) {
+    Session(const TcpConnectionPtr &conn, Downstream::Resume resume, PressureStats &stats,
+            flowgate::http::AccessLog &log)
+        : output(std::make_shared<Downstream>(conn, std::move(resume), stats, log)) {
         parser.header_limit(16 * 1024);
         parser.body_limit(1024 * 1024);
         parser.eager(true);
@@ -64,12 +66,25 @@ struct Session {
 
 using SessionPtr = std::shared_ptr<Session>;
 
+void reject(const TcpConnectionPtr &conn, int status, std::string_view reason) {
+    auto session = boost::any_cast<SessionPtr>(conn->getContext());
+    auto &trace = session->output->trace;
+    conn->send(trace.decorate(flowgate::http::errorResponse(status, reason)));
+    trace.finish(true);
+    conn->shutdown();
+    conn->forceCloseWithDelay(2);
+}
+
 struct Service {
     const Configuration &config;
     Dispatcher &dispatcher;
     flowgate::control::RouteTable &routes;
     flowgate::http::Relay &relay;
-    std::atomic<int> connections{0};
+    flowgate::http::AccessLog &log;
+    std::mutex mutex{};
+    std::unordered_set<TcpConnectionPtr> clients{};
+    void shutdownTick(muduo::net::EventLoop &loop);
+    Clock::time_point cutoff{};
     PressureStats pressure{};
 
     void connectionChanged(const TcpConnectionPtr &conn);
@@ -77,16 +92,48 @@ struct Service {
     void onRequest(const TcpConnectionPtr &conn, muduo::net::Buffer *input);
 };
 
+// 信号处理器只设置标志。主循环停止接收新业务，连接所属 I/O 线程负责关闭空闲连接。
+void Service::shutdownTick(muduo::net::EventLoop &loop) {
+    if (!draining.test())
+        return;
+    const auto now = Clock::now();
+    if (cutoff == Clock::time_point{})
+        cutoff = now + std::chrono::seconds(config.drainSeconds);
+    std::lock_guard lock(mutex);
+    auto stats = dispatcher.stats();
+    if (clients.empty() && !stats.active && !stats.waiting) {
+        loop.quit();
+        return;
+    }
+    for (const auto &conn : clients) {
+        conn->getLoop()->queueInLoop([conn, expired = now >= cutoff] {
+            auto state = boost::any_cast<SessionPtr>(conn->getMutableContext());
+            if (expired || (state && !(*state)->dispatched))
+                conn->forceClose();
+        });
+    }
+    // 为断连回调、Redis 归还和异步日志留出最后两秒。
+    if (now > cutoff + 2s)
+        std::_Exit(1);
+}
+
 void Service::connectionChanged(const TcpConnectionPtr &conn) {
     if (conn->connected()) {
-        if (++connections > config.maxConnections) {
-            conn->forceClose();
-            return;
+        {
+            std::lock_guard lock(mutex);
+            if (clients.size() >= static_cast<std::size_t>(config.maxConnections)) {
+                conn->forceClose();
+                return;
+            }
+            clients.insert(conn);
         }
         begin(conn, false);
         return;
     }
-    --connections;
+    {
+        std::lock_guard lock(mutex);
+        clients.erase(conn);
+    }
     if (auto session = boost::any_cast<SessionPtr>(conn->getMutableContext())) {
         (*session)->output->cancel();
         (*session)->cancelTimer(conn->getLoop());
@@ -97,11 +144,16 @@ void Service::connectionChanged(const TcpConnectionPtr &conn) {
 }
 
 void Service::begin(const TcpConnectionPtr &conn, bool reused) {
+    if (reused && draining.test()) {
+        conn->shutdown();
+        conn->forceCloseWithDelay(1);
+        return;
+    }
     if (reused) {
         boost::any_cast<SessionPtr>(conn->getContext())->cancelTimer(conn->getLoop());
     }
     auto session = std::make_shared<Session>(
-        conn, [this](const auto &client) { begin(client, true); }, pressure);
+        conn, [this](const auto &client) { begin(client, true); }, pressure, log);
     conn->setContext(session);
     conn->setWriteCompleteCallback(
         [output = session->output](const TcpConnectionPtr &) { output->onProgress(); });
@@ -238,6 +290,17 @@ void Service::onRequest(const TcpConnectionPtr &conn, muduo::net::Buffer *input)
         return reject(conn, error == http::error::body_limit ? 413 : 400, "invalid request");
     }
     auto request = parser.release();
+    if (request.method() == http::verb::get &&
+        (request.target() == "/healthz" || request.target() == "/readyz")) {
+        const bool ok = request.target() == "/healthz" || (!draining.test() && routes.available());
+        const std::string body = ok ? "ok\n" : "unavailable\n";
+        conn->send(std::string("HTTP/1.1 ") + (ok ? "200 OK" : "503 Unavailable") +
+                   "\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: " +
+                   std::to_string(body.size()) + "\r\n\r\n" + body);
+        conn->shutdown();
+        conn->forceCloseWithDelay(2);
+        return;
+    }
     if (request.method() == http::verb::get && request.target() == "/metrics" &&
         !config.metrics.empty()) {
         if (request.count(http::field::authorization) != 1 ||
@@ -253,6 +316,9 @@ void Service::onRequest(const TcpConnectionPtr &conn, muduo::net::Buffer *input)
     if (request.method() != http::verb::post || request.target() != "/v1/chat/completions") {
         return reject(conn, 404, "unknown route");
     }
+    session->output->trace.begin();
+    if (draining.test())
+        return reject(conn, 503, "gateway draining");
     auto appIndex = config.identify(request);
     if (!appIndex) {
         return reject(conn, 401, "invalid application key");
@@ -308,7 +374,11 @@ int main() {
         }
         flowgate::http::Relay relay(config.timeouts, config.limits.capacity());
         flowgate::Dispatcher dispatcher(config.limits, config.schedulingLimits());
-        Service service{config, dispatcher, routes, relay};
+        flowgate::http::AccessLog log(setting("FG_ACCESS_LOG") == "1");
+        Service service{config, dispatcher, routes, relay, log};
+        std::signal(SIGTERM, stop);
+        std::signal(SIGINT, stop);
+        loop.runEvery(0.1, [&] { service.shutdownTick(loop); });
         muduo::net::TcpServer server(
             &loop, muduo::net::InetAddress(config.listenPort, !config.listenAll), "FlowGate");
         flowgate::control::Plane plane(loop, config.node, dispatcher, routes);

@@ -82,7 +82,8 @@ bool Configuration::load() {
         return false;
     }
     listenAll = bind == "0.0.0.0";
-    if (!positiveSetting("FG_IO_THREADS", ioThreads) || ioThreads > 32 ||
+    if (!positiveSetting("FG_DRAIN_SECONDS", drainSeconds) || drainSeconds > 3600 ||
+        !positiveSetting("FG_IO_THREADS", ioThreads) || ioThreads > 32 ||
         !positiveSetting("FG_WORKERS", limits.workers) || limits.workers > 256 ||
         !positiveSetting("FG_MAX_CONNECTIONS", maxConnections) || maxConnections > 65536) {
         return false;

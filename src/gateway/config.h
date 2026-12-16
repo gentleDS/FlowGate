@@ -36,6 +36,7 @@ struct Configuration {
     control::Endpoints controllers;
     uint16_t listenPort = 8080;
     bool listenAll = false;
+    int drainSeconds = 30;
     int ioThreads = 2;
     int maxConnections = 512;
 

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(FlowGate VERSION 0.15.0 LANGUAGES CXX)
+project(FlowGate VERSION 0.16.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -16,7 +16,7 @@ add_library(scheduling src/scheduling/dispatcher.cpp)
 target_include_directories(scheduling PUBLIC src)
 target_link_libraries(scheduling PUBLIC Threads::Threads)
 
-add_library(relay src/http/relay.cpp src/http/downstream.cpp)
+add_library(relay src/http/relay.cpp src/http/downstream.cpp src/http/trace.cpp)
 target_include_directories(relay PUBLIC src)
 target_include_directories(relay SYSTEM PUBLIC ${MUDUO_INCLUDE})
 target_link_libraries(relay PUBLIC ${MUDUO_NET} ${MUDUO_BASE} Threads::Threads Boost::headers
@@ -71,6 +71,9 @@ if(BUILD_TESTING)
     add_test(NAME async_relay COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/async_test.py
              $<TARGET_FILE:flowgate>)
     set_tests_properties(async_relay PROPERTIES TIMEOUT 20 RESOURCE_LOCK gateway_port)
+    add_test(NAME drainage COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/drain_test.py
+             $<TARGET_FILE:flowgate>)
+    set_tests_properties(drainage PROPERTIES TIMEOUT 15 RESOURCE_LOCK gateway_port)
     add_test(NAME lifecycle COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/lifecycle_test.py
              $<TARGET_FILE:flowgate>)
     add_executable(rpc_test tests/rpc_test.cpp)

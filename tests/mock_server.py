@@ -62,7 +62,7 @@ class ModelHandler(BaseHTTPRequestHandler):
             self.chunk(b"data: [DONE]\n\n")
             self.chunk(b"")
             return
-        result = {"echo": data, "port": self.client_address[1],
+        result = {"trace": self.headers.get("X-Request-ID"), "echo": data, "port": self.client_address[1],
                   "replica": self.server.server_port}
         if data.get("include_usage"):
             result["usage"] = {"total_tokens": 7}

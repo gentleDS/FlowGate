@@ -113,6 +113,7 @@ struct Exchange {
         headers.add("Content-Type: application/json");
         headers.add("Accept: application/json, text/event-stream");
         headers.add("Expect:");
+        headers.add("X-Request-ID: " + request.output->trace.id());
         if (!request.upstream.bearer.empty()) {
             headers.add("Authorization: Bearer " + request.upstream.bearer);
         }

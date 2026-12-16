@@ -2,7 +2,7 @@
 
 面向在线对话、Agent 和离线批处理的 C++20 网关。多个应用使用独立密钥共享模型上游，按应用控制并发、排队和请求预算，支持 HTTP/1.1 与 SSE。
 
-**当前版本 v0.15.0** · [服务变更通知、快照恢复与主动探测](docs/releases/v0.15/README.md)
+**当前版本 v0.16.0** · [请求追踪、优雅停机和容器部署](docs/releases/v0.16/README.md)
 
 | 入口 | 工作内容 |
 |---|---|
@@ -28,6 +28,7 @@
 - [v0.13.0 异步上游连接池与分阶段超时](docs/releases/v0.13/README.md)
 - [v0.14.0 多模型选路与三层配额](docs/releases/v0.14/README.md)
 - [v0.15.0 服务变更通知、快照恢复与主动探测](docs/releases/v0.15/README.md)
+- [v0.16.0 请求追踪、优雅停机和容器部署](docs/releases/v0.16/README.md)
 - [源码复用记录](NOTICE.md)
 
 ## 从源码验证
@@ -47,6 +48,10 @@ docker build -t flowgate-integration:local -f deploy/Dockerfile.integration .
 ```
 
 跨容器控制端切换与远程 Redis 验证可运行 `python tests/network_test.py`。详见 [网络配置和使用边界](docs/releases/v0.11/README.md)。
+
+## 容器运行
+
+准备密钥和完整模型端点后运行 `docker compose up -d --build`。详见 [运行镜像、健康检查和停机](docs/releases/v0.16/README.md)。
 
 ## 手动试用
 
