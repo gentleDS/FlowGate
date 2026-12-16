@@ -20,6 +20,7 @@ struct Application {
 
 // 在启动线程前完成解析。所有工作线程只读同一份配置。
 struct Configuration {
+    quota::RedisSettings redis;
     std::vector<Application> applications;
     std::vector<http::Upstream> upstreams;
     std::string node;

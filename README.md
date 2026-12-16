@@ -2,7 +2,7 @@
 
 面向在线对话、Agent 和离线批处理的 C++20 网关。多个应用使用独立密钥共享模型上游，按应用控制并发、排队和请求预算，支持 HTTP/1.1 与 SSE。
 
-**当前版本 v0.9.0** · [应用级并发隔离与共享配额](docs/releases/v0.9/README.md)
+**当前版本 v0.10.0** · [跨网关并发限制与名额回收](docs/releases/v0.10/README.md)
 
 | 入口 | 工作内容 |
 |---|---|
@@ -22,6 +22,7 @@
 - [v0.7.0 双向连接复用与流式背压](docs/releases/v0.7/README.md)
 - [v0.8.0 RPC 路由热更新与故障恢复](docs/releases/v0.8/README.md)
 - [v0.9.0 应用级并发隔离与共享配额](docs/releases/v0.9/README.md)
+- [v0.10.0 跨网关并发限制与名额回收](docs/releases/v0.10/README.md)
 - [源码复用记录](NOTICE.md)
 
 ## 从源码验证

@@ -1,8 +1,8 @@
 #include "quota/budget.h"
 #include "scripts.h"
 
+#include <cstdio>
 #include <hiredis/hiredis.h>
-#include <iostream>
 #include <memory>
 #include <nlohmann/json.hpp>
 
@@ -12,14 +12,22 @@ using Json = nlohmann::json;
 using Connection = std::unique_ptr<redisContext, decltype(&redisFree)>;
 using Reply = std::unique_ptr<redisReply, decltype(&freeReplyObject)>;
 
-redisContext *connection(uint16_t port) {
-    // 一个进程只连接本机一个 Redis 端口。每线程独占同步连接，网络失败后下次重建。
+redisContext *connection(const RedisSettings &redis) noexcept {
+    // 一个进程只连接一个 Redis 端点。每线程独占同步连接，网络失败后下次重建。
     thread_local Connection client(nullptr, redisFree);
     if (!client || client->err) {
         const timeval timeout{0, 250000};
-        client.reset(redisConnectWithTimeout("127.0.0.1", port, timeout));
+        client.reset(redisConnectWithTimeout(redis.host.c_str(), redis.port, timeout));
         if (!client || client->err || redisSetTimeout(client.get(), timeout) != REDIS_OK) {
             client.reset();
+        } else if (!redis.password.empty()) {
+            Reply reply(static_cast<redisReply *>(redisCommand(
+                            client.get(), "AUTH %b", redis.password.data(), redis.password.size())),
+                        freeReplyObject);
+            if (!reply || reply->type != REDIS_REPLY_STATUS ||
+                std::string_view(reply->str, reply->len) != "OK") {
+                client.reset();
+            }
         }
     }
     return client.get();
@@ -28,11 +36,18 @@ redisContext *connection(uint16_t port) {
 constexpr auto kUsageBuffer = 256 * 1024;
 } // namespace
 
-Budget::Budget(Policy policy, const std::string &application)
-    : policy_(policy), key_("flowgate:v1:" + application) {}
+Budget::Budget(const RedisSettings &redis, Policy policy, const std::string &application)
+    : redis_(redis), policy_(policy),
+      activeKey_("flowgate:active:{flowgate:v1:" + application + "}"),
+      key_("flowgate:v1:" + application) {}
 
-int Budget::reserve(const std::string &body) {
-    if (!policy_.port) {
+Budget::~Budget() {
+    // 异常退出也走同一条释放路径。若 Redis 不可用，租约到期后自动回收。
+    release(-1);
+}
+
+int Budget::reserve(const std::string &body, std::chrono::steady_clock::time_point deadline) {
+    if (!redis_.port) {
         return 200;
     }
     auto json = Json::parse(body, nullptr, false);
@@ -52,16 +67,30 @@ int Budget::reserve(const std::string &body) {
         return 400;
     }
     const int estimate = static_cast<int>(body.size()) + limit.get<int>() * json.value("n", 1);
-    auto *client = connection(policy_.port);
+    auto *client = connection(redis_);
     if (!client) {
         return 503;
     }
-    Reply reply(
-        static_cast<redisReply *>(redisCommand(client, "EVAL %s 1 %s %d %d %d", reserveScript,
-                                               key_.c_str(), policy_.rpm, policy_.tpm, estimate)),
-        freeReplyObject);
+    // 仅传剩余时长，由 Redis 计算绝对时间，避免网关时钟偏差。
+    // 留出慢客户端写等待与 curl 取消回调的余量，不在每个流式回调里同步续租。
+    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               deadline - std::chrono::steady_clock::now())
+                               .count();
+    if (remaining <= 0) {
+        return 504;
+    }
+    const int lifetime = static_cast<int>(remaining) + 4000;
+    Reply reply(static_cast<redisReply *>(redisCommand(client, "EVAL %s 2 %s %s %d %d %d %d %d",
+                                                       reserveScript, key_.c_str(),
+                                                       activeKey_.c_str(), policy_.rpm, policy_.tpm,
+                                                       estimate, policy_.maxInFlight, lifetime)),
+                freeReplyObject);
     if (!reply || reply->type != REDIS_REPLY_STRING) {
         return 503;
+    }
+    if (std::string_view(reply->str, reply->len) == "busy") {
+        concurrencyDenied_ = true;
+        return 429;
     }
     ticket_.assign(reply->str, reply->len);
     return ticket_.empty() ? 429 : 200;
@@ -105,25 +134,29 @@ void Budget::observe(std::string_view bytes, bool streaming) {
     }
 }
 
-void Budget::settle() {
-    if (ticket_.empty() || overflow_) {
+void Budget::settle(bool completed) {
+    if (ticket_.empty()) {
         return;
     }
-    if (!streaming_) {
+    if (completed && !overflow_ && !streaming_) {
         parseUsage(buffer_);
     }
-    if (!actual_) {
-        return;
-    }
-    auto *client = connection(policy_.port);
-    Reply reply(
-        client ? static_cast<redisReply *>(redisCommand(client, "EVAL %s 1 %s %s %d", settleScript,
-                                                        key_.c_str(), ticket_.c_str(), *actual_))
-               : nullptr,
-        freeReplyObject);
-    if (!reply || reply->type != REDIS_REPLY_INTEGER) {
-        std::cerr << "usage settlement unavailable, keeping reservation\n";
-    }
+    release(completed && !overflow_ ? actual_.value_or(-1) : -1);
 }
 
+void Budget::release(int actual) noexcept {
+    if (ticket_.empty()) {
+        return;
+    }
+    auto *client = connection(redis_);
+    Reply reply(client ? static_cast<redisReply *>(redisCommand(
+                             client, "EVAL %s 2 %s %s %s %d %d", settleScript, key_.c_str(),
+                             activeKey_.c_str(), ticket_.c_str(), actual, policy_.maxInFlight))
+                       : nullptr,
+                freeReplyObject);
+    ticket_.clear();
+    if (!reply || reply->type != REDIS_REPLY_INTEGER) {
+        std::fputs("flowgate: quota release unconfirmed, relying on expiry\n", stderr);
+    }
+}
 } // namespace flowgate::quota

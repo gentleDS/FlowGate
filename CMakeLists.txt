@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(FlowGate VERSION 0.9.0 LANGUAGES CXX)
+project(FlowGate VERSION 0.10.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -80,7 +80,9 @@ if(BUILD_TESTING)
     if(FLOWGATE_REDIS)
         add_test(NAME quota COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/quota_test.py
                  $<TARGET_FILE:flowgate>)
-        set_tests_properties(quota PROPERTIES TIMEOUT 30 RESOURCE_LOCK gateway_port)
+        add_test(NAME leases COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/leases_test.py
+                 $<TARGET_FILE:flowgate>)
+        set_tests_properties(quota leases PROPERTIES TIMEOUT 30 RESOURCE_LOCK gateway_port)
     endif()
     if(FLOWGATE_ZK)
         add_test(NAME discovery COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/control_test.py

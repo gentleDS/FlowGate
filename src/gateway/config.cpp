@@ -1,6 +1,7 @@
 #include "gateway/config.h"
 
 #include <algorithm>
+#include <arpa/inet.h>
 #include <charconv>
 #include <cstdlib>
 #include <curl/curl.h>
@@ -100,12 +101,20 @@ bool Configuration::load() {
         return false;
     }
     limits.fifoBaseline = setting("FG_BENCH_FIFO") == "1";
-    if (!positiveSetting("FG_REDIS_PORT", policy.port) || !positiveSetting("FG_RPM", policy.rpm) ||
-        !positiveSetting("FG_TPM", policy.tpm)) {
+    redis.host = setting("FG_REDIS_HOST", "127.0.0.1");
+    in_addr address{};
+    if (!positiveSetting("FG_REDIS_PORT", redis.port) || !positiveSetting("FG_RPM", policy.rpm) ||
+        !positiveSetting("FG_TPM", policy.tpm) ||
+        !positiveSetting("FG_CLUSTER_CONCURRENCY", policy.maxInFlight) ||
+        policy.maxInFlight > 65536 || !readSecret("FG_REDIS_PASSWORD", redis.password) ||
+        inet_pton(AF_INET, redis.host.c_str(), &address) != 1 ||
+        (ntohl(address.s_addr) >> 24 != 127 && redis.password.empty()) ||
+        (!redis.port &&
+         (policy.maxInFlight || !redis.password.empty() || std::getenv("FG_REDIS_HOST")))) {
         return false;
     }
 #ifndef FLOWGATE_REDIS
-    if (policy.port) {
+    if (redis.port) {
         std::cerr << "rebuild with FLOWGATE_REDIS enabled\n";
         return false;
     }
@@ -154,7 +163,7 @@ bool Configuration::loadApplications(quota::Policy policy) {
     }
     if (limits.fifoBaseline || std::getenv("FG_CHAT_KEY") || std::getenv("FG_BATCH_KEY") ||
         std::getenv("FG_CHAT_KEY_FILE") || std::getenv("FG_BATCH_KEY_FILE") ||
-        std::getenv("FG_RPM") || std::getenv("FG_TPM")) {
+        std::getenv("FG_RPM") || std::getenv("FG_TPM") || std::getenv("FG_CLUSTER_CONCURRENCY")) {
         return false;
     }
     std::ifstream input(file);
@@ -167,17 +176,23 @@ bool Configuration::loadApplications(quota::Policy policy) {
             continue;
         }
         AppLimits cap{};
-        quota::Policy budget{policy.port};
+        quota::Policy budget;
         if (!(row >> lane >> cap.concurrency >> cap.waiting >> budget.rpm >> budget.tpm) ||
-            row >> extra || id.size() > 48 ||
+            id.size() > 48 ||
             id.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != std::string::npos ||
             !names.insert(id).second || names.size() > 256 || (lane != "chat" && lane != "batch") ||
             !cap.concurrency || cap.concurrency > limits.workers || !cap.waiting ||
             cap.waiting > limits.waitingPerLane) {
             return false;
         }
-        // 禁止在未连接 Redis 时静默忽略非零配额。
-        if (policy.port ? (budget.rpm <= 0 || budget.tpm <= 0) : (budget.rpm || budget.tpm)) {
+        // 可选的第七列是跨网关的应用并发上限。保留旧的六列格式。
+        row >> std::ws;
+        if (!row.eof() && (!(row >> budget.maxInFlight) || row >> extra || budget.maxInFlight < 0 ||
+                           budget.maxInFlight > 65536)) {
+            return false;
+        }
+        if (redis.port ? (budget.rpm <= 0 || budget.tpm <= 0)
+                       : (budget.rpm || budget.tpm || budget.maxInFlight)) {
             return false;
         }
         cap.lane = lane == "chat" ? Lane::Interactive : Lane::Batch;

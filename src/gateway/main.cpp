@@ -145,9 +145,15 @@ void execute(const Configuration &config, flowgate::control::RouteTable &routes,
                                 keepAlive};
 #ifdef FLOWGATE_REDIS
     const auto &app = config.applications[appIndex];
-    flowgate::quota::Budget budget(app.budget, app.id);
-    const auto status = budget.reserve(body);
+    flowgate::quota::Budget budget(config.redis, app.budget, app.id);
+    const auto status = budget.reserve(body, deadline);
     if (status != 200) {
+        if (status == 504) {
+            return fail(504, "request timeout");
+        }
+        if (budget.concurrencyDenied()) {
+            return fail(429, "application concurrency exceeded");
+        }
         return fail(status, status == 400   ? "invalid output token limit or candidate count"
                             : status == 429 ? "application quota exceeded"
                                             : "quota service unavailable");
@@ -164,12 +170,10 @@ void execute(const Configuration &config, flowgate::control::RouteTable &routes,
     lease->finish(result.upstreamFailed     ? Outcome::Failed
                   : result.receivedResponse ? Outcome::Healthy
                                             : Outcome::Neutral);
-    output->finish(result.complete, result.reusable);
 #ifdef FLOWGATE_REDIS
-    if (result.complete && !result.upstreamFailed) {
-        budget.settle();
-    }
+    budget.settle(result.receivedResponse && !result.upstreamFailed);
 #endif
+    output->finish(result.complete, result.reusable);
 }
 
 void Service::onRequest(const TcpConnectionPtr &conn, muduo::net::Buffer *input) {
