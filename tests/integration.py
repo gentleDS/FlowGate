@@ -126,6 +126,17 @@ class GatewayTest(unittest.TestCase):
         with request({}, "batch") as response:
             self.assertEqual(response.status, 200)
 
+    def test_retry_after(self):
+        with request({"status": 429, "retry_after": 1}) as response:
+            self.assertEqual(response.status, 429)
+            self.assertEqual(response.getheader("Retry-After"), "1")
+            response.read()
+        with request({}) as response:
+            self.assertEqual(response.status, 503)
+        time.sleep(1.1)
+        with request({}) as response:
+            self.assertEqual(response.status, 200)
+
     def test_body_limit(self):
         with closing(socket.create_connection(("127.0.0.1", 8080), timeout=2)) as conn:
             conn.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: local\r\n"

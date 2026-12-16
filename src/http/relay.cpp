@@ -25,9 +25,14 @@ std::string responseHead(CURL *handle, bool keepAlive, bool &bodyAllowed) {
     const bool stream = type && std::string_view(type).starts_with("text/event-stream");
     bodyAllowed = status != 204 && status != 304;
     const std::string framing = bodyAllowed ? "Transfer-Encoding: chunked\r\n" : "";
+    curl_off_t retry = 0;
+    if (status == 429 || status == 503)
+        curl_easy_getinfo(handle, CURLINFO_RETRY_AFTER, &retry);
+    const std::string delay = retry > 0 ? "Retry-After: " + std::to_string(retry) + "\r\n" : "";
     return "HTTP/1.1 " + std::to_string(status) +
            " Response\r\nContent-Type: " + (stream ? "text/event-stream" : "application/json") +
-           "\r\n" + framing + "Connection: " + (keepAlive ? "keep-alive" : "close") + "\r\n\r\n";
+           "\r\n" + framing + delay + "Connection: " + (keepAlive ? "keep-alive" : "close") +
+           "\r\n\r\n";
 }
 
 struct Headers {
@@ -138,8 +143,11 @@ struct Exchange {
         if (code == CURLE_OK) {
             long status = 0;
             curl_easy_getinfo(easy.get(), CURLINFO_RESPONSE_CODE, &status);
-            return {send({}) == Downstream::Status::Written, status >= 500, request.keepAlive,
-                    true};
+            curl_off_t retry = 0;
+            if (status == 429 || status == 503)
+                curl_easy_getinfo(easy.get(), CURLINFO_RETRY_AFTER, &retry);
+            return {send({}) == Downstream::Status::Written, status >= 500, request.keepAlive, true,
+                    static_cast<long>(std::clamp<curl_off_t>(retry, 0, 3600))};
         }
         const bool failed = !local && code != CURLE_WRITE_ERROR;
         if (started)

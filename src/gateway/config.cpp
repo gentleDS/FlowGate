@@ -152,12 +152,86 @@ bool Configuration::load() {
     } else if (controller && setting("FG_ZOOKEEPER").empty()) {
         controllers.push_back({"127.0.0.1", controller});
     }
+    if (const auto *file = std::getenv("FG_MODELS_FILE")) {
+        if (!redis.port || std::getenv("FG_UPSTREAM") || std::getenv("FG_BACKUP") ||
+            std::getenv("FG_UPSTREAM_KEY") || std::getenv("FG_UPSTREAM_KEY_FILE") ||
+            std::getenv("FG_BACKUP_KEY") || std::getenv("FG_BACKUP_KEY_FILE") ||
+            !loadCatalog(file)) {
+            return false;
+        }
+    }
     for (const auto &upstream : upstreams) {
         if (!validEndpoint(upstream.endpoint)) {
             return false;
         }
     }
     return loadApplications(policy);
+}
+
+bool Configuration::loadCatalog(const std::string &file) {
+    std::ifstream input(file);
+    std::unordered_map<std::string, quota::Scope> budgets;
+    std::unordered_map<std::string, std::string> keys;
+    std::unordered_set<std::string> uniqueKeys;
+    std::string line;
+    upstreams.clear();
+    initialRoutes.clear();
+    while (std::getline(input, line)) {
+        std::istringstream row(line);
+        std::string kind, id, extra;
+        if (!(row >> kind) || kind.starts_with('#'))
+            continue;
+        if (!(row >> id) || id.size() > 128)
+            return false;
+        if (kind == "model" || kind == "provider") {
+            quota::Policy policy;
+            if (!(row >> policy.rpm >> policy.tpm >> policy.maxInFlight) || row >> extra ||
+                policy.rpm <= 0 || policy.tpm <= 0 || policy.maxInFlight < 0 ||
+                policy.maxInFlight > 65536)
+                return false;
+            quota::Scope scope{kind + ":" + id, policy};
+            if (kind == "model") {
+                if (id.find_first_not_of(
+                        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_/:") !=
+                        std::string::npos ||
+                    !models.emplace(id, Model{scope}).second)
+                    return false;
+            } else {
+                std::string key;
+                if (id.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") !=
+                        std::string::npos ||
+                    !readSecret("FG_PROVIDER_" + id + "_KEY", key) || key.empty() ||
+                    !uniqueKeys.insert(key).second || !budgets.emplace(id, scope).second)
+                    return false;
+                keys.emplace(id, std::move(key));
+            }
+            continue;
+        }
+
+        // endpoint 的声明顺序是 RPC 下标。一次声明可绑定多个模型，共用健康度与供应商预算。
+        unsigned weight = 0;
+        std::string url, name;
+        if (kind != "endpoint" || !budgets.contains(id) || !(row >> weight >> url) || weight == 0 ||
+            weight > 64 || initialRoutes.size() + weight > 64)
+            return false;
+        const auto index = static_cast<uint32_t>(upstreams.size());
+        bool any = false;
+        while (row >> name) {
+            auto found = models.find(name);
+            if (found == models.end())
+                return false;
+            found->second.endpoints |= uint64_t{1} << index;
+            any = true;
+        }
+        if (!any)
+            return false;
+        upstreams.push_back({url, keys.at(id)});
+        providers.push_back(budgets.at(id));
+        initialRoutes.insert(initialRoutes.end(), weight, index);
+    }
+    return input.eof() && !input.bad() && !models.empty() &&
+           std::all_of(models.begin(), models.end(),
+                       [](const auto &entry) { return entry.second.endpoints != 0; });
 }
 
 bool Configuration::loadApplications(quota::Policy policy) {

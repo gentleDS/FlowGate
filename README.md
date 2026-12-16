@@ -2,7 +2,7 @@
 
 面向在线对话、Agent 和离线批处理的 C++20 网关。多个应用使用独立密钥共享模型上游，按应用控制并发、排队和请求预算，支持 HTTP/1.1 与 SSE。
 
-**当前版本 v0.13.0** · [异步上游连接池与分阶段超时](docs/releases/v0.13/README.md)
+**当前版本 v0.14.0** · [多模型选路与三层配额](docs/releases/v0.14/README.md)
 
 | 入口 | 工作内容 |
 |---|---|
@@ -26,6 +26,7 @@
 - [v0.11.0 多控制端同步与跨容器服务发现](docs/releases/v0.11/README.md)
 - [v0.12.0 慢客户端背压与低水位恢复](docs/releases/v0.12/README.md)
 - [v0.13.0 异步上游连接池与分阶段超时](docs/releases/v0.13/README.md)
+- [v0.14.0 多模型选路与三层配额](docs/releases/v0.14/README.md)
 - [源码复用记录](NOTICE.md)
 
 ## 从源码验证

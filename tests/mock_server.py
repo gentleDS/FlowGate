@@ -62,6 +62,8 @@ class ModelHandler(BaseHTTPRequestHandler):
             result["usage"] = {"total_tokens": 7}
         payload = json.dumps(result).encode()
         self.send_response(data.get("status", 200))
+        if data.get("retry_after"):
+            self.send_header("Retry-After", str(data["retry_after"]))
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()

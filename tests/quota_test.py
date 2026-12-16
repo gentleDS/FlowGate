@@ -1,5 +1,6 @@
 """Two local gateway processes share one isolated Redis instance."""
 import os
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -74,6 +75,32 @@ def main():
         assert status(data, "jobs", 8082) == 200
         assert redis_cli("HGET", "flowgate:v1:SEARCH", "requests") == "2"
         assert redis_cli("HGET", "flowgate:v1:HELP", "requests") == "1"
+        # Different apps and models compete for the same provider budget.
+        catalog = Path(temp) / "models.conf"
+        second = start_model(stack)
+        catalog.write_text("provider P 2 10000 3\nmodel fast 1 4000 2\nmodel deep 3 6000 2\n"
+                           f"endpoint P 1 http://127.0.0.1:{model}{ROUTE} fast\n"
+                           f"endpoint P 2 http://127.0.0.1:{second}{ROUTE} deep\n")
+        apps.write_text("A chat 2 4 10 20000 3\nB batch 1 4 10 20000 3\n")
+        catalog_env = dict(os.environ, FG_APPS_FILE=str(apps), FG_APP_A_KEY="a", FG_APP_B_KEY="b",
+                           FG_REDIS_PORT=redis_port, FG_MODELS_FILE=str(catalog),
+                           FG_PROVIDER_P_KEY="mock-upstream", NO_PROXY="127.0.0.1")
+        for port in (8084, 8085):
+            run_process(stack, [sys.argv[1]], env=dict(catalog_env, FG_PORT=str(port)))
+            wait_for(lambda: status(dict(data, model="unknown"), "a", port) == 400)
+        with request(dict(data, model="fast"), "a", port=8084) as response:
+            assert json.load(response)["replica"] == model
+        with request(dict(data, model="fast"), "b", port=8085) as response:
+            assert response.status == 429 and b"model quota" in response.read()
+        assert redis_cli("EXISTS", "flowgate:v1:B") == "0"
+        with request(dict(data, model="deep"), "b", port=8085) as response:
+            assert json.load(response)["replica"] == second
+        with request(dict(data, model="deep"), "a", port=8084) as response:
+            assert response.status == 429 and b"provider quota" in response.read()
+        wait_for(lambda: redis_cli("HGET", "flowgate:v1:provider:P", "tokens") == "14")
+        for scope in ("A", "B", "model:fast", "model:deep"):
+            assert redis_cli("HGET", "flowgate:v1:" + scope, "requests") == "1"
+            assert redis_cli("HGET", "flowgate:v1:" + scope, "tokens") == "7"
         redis.terminate()
         redis.wait(3)
         assert status(data, "batch") == 503

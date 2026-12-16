@@ -25,6 +25,7 @@ struct Result {
     bool upstreamFailed; // 客户端主动取消不应隔离上游。
     bool reusable = false;
     bool receivedResponse = false; // 本地错误不算上游探测成功。
+    long retryAfter = 0;
 };
 
 struct Transfer {

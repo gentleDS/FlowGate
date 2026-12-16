@@ -13,6 +13,11 @@ namespace flowgate::gateway {
 
 std::string setting(const char *name, std::string fallback = {});
 
+struct Model {
+    quota::Scope scope;
+    uint64_t endpoints = 0;
+};
+
 struct Application {
     std::string id;
     quota::Policy budget;
@@ -24,6 +29,9 @@ struct Configuration {
     quota::RedisSettings redis;
     std::vector<Application> applications;
     std::vector<http::Upstream> upstreams;
+    std::unordered_map<std::string, Model> models;
+    std::vector<quota::Scope> providers;
+    std::vector<uint32_t> initialRoutes{0};
     std::string node;
     control::Endpoints controllers;
     uint16_t listenPort = 8080;
@@ -42,6 +50,7 @@ struct Configuration {
     std::optional<std::size_t> identify(const boost::beast::http::fields &fields) const;
 
   private:
+    bool loadCatalog(const std::string &file);
     bool loadApplications(quota::Policy policy);
     std::unordered_map<std::string, std::size_t> credentials_;
 };

@@ -87,7 +87,7 @@ def main():
         route_file.write_text("3 1")
         controller.send_signal(signal.SIGHUP)
         wait_for(lambda: "applied_revision=3" in logs.read_text())
-        route_file.write_text("4 0 9")
+        route_file.write_text("4 0 64")
         controller.send_signal(signal.SIGHUP)
         wait_for(lambda: "keeping revision 3" in logs.read_text())
         wait_for(lambda: get_replica() == second and get_replica(8081) == second)

@@ -137,7 +137,22 @@ void execute(const Configuration &config, flowgate::control::RouteTable &routes,
     if (Clock::now() >= queueDeadline) {
         return fail(504, "queue timeout");
     }
-    auto lease = routes.acquire();
+    uint64_t allowed = UINT64_MAX;
+#ifdef FLOWGATE_REDIS
+    const auto &app = config.applications[appIndex];
+    auto budget = std::make_shared<flowgate::quota::Budget>(config.redis, app.budget, app.id);
+    if (!budget->prepare(body))
+        return fail(400, "invalid request or output token limit");
+    const flowgate::quota::Scope *model = nullptr;
+    if (!config.models.empty()) {
+        auto found = config.models.find(budget->model());
+        if (found == config.models.end())
+            return fail(400, "unknown model");
+        model = &found->second.scope;
+        allowed = found->second.endpoints;
+    }
+#endif
+    auto lease = routes.acquire(Clock::now(), allowed);
     if (!lease) {
         return fail(503, "no healthy upstream");
     }
@@ -146,19 +161,19 @@ void execute(const Configuration &config, flowgate::control::RouteTable &routes,
         config.upstreams[route->index()], std::move(body), output, keepAlive, deadline, {}, {}};
     std::function<void(bool)> settle;
 #ifdef FLOWGATE_REDIS
-    const auto &app = config.applications[appIndex];
-    auto budget = std::make_shared<flowgate::quota::Budget>(config.redis, app.budget, app.id);
-    const auto status = budget->reserve(transfer.body, deadline);
+    const auto *provider = model ? &config.providers.at(route->index()) : nullptr;
+    const auto status = budget->reserve(deadline, model, provider);
     if (status != 200) {
         if (status == 504) {
             return fail(504, "request timeout");
         }
-        if (budget->concurrencyDenied()) {
-            return fail(429, "application concurrency exceeded");
+        if (status == 429) {
+            const std::string message =
+                std::string(budget->deniedScope()) +
+                (budget->concurrencyDenied() ? " concurrency exceeded" : " quota exceeded");
+            return fail(429, message.c_str());
         }
-        return fail(status, status == 400   ? "invalid output token limit or candidate count"
-                            : status == 429 ? "application quota exceeded"
-                                            : "quota service unavailable");
+        return fail(503, "quota service unavailable");
     }
     transfer.observe = [budget](std::string_view bytes, bool streaming) {
         budget->observe(bytes, streaming);
@@ -172,7 +187,8 @@ void execute(const Configuration &config, flowgate::control::RouteTable &routes,
         using Outcome = flowgate::control::RouteTable::Outcome;
         route->finish(result.upstreamFailed     ? Outcome::Failed
                       : result.receivedResponse ? Outcome::Healthy
-                                                : Outcome::Neutral);
+                                                : Outcome::Neutral,
+                      result.retryAfter);
         // Redis 结算交回工作线程，避免一次慢查询阻塞整个 curl 事件循环。
         dispatcher.complete(std::move(permit), [output, settle = std::move(settle), result] {
             output->finish(result.complete, result.reusable);
@@ -282,7 +298,7 @@ int main() {
     }
     {
         muduo::net::EventLoop loop;
-        flowgate::control::RouteTable routes(config.upstreams.size());
+        flowgate::control::RouteTable routes(config.upstreams.size(), config.initialRoutes);
         flowgate::http::Relay relay(config.timeouts, config.limits.capacity());
         flowgate::Dispatcher dispatcher(config.limits, config.schedulingLimits());
         Service service{config, dispatcher, routes, relay};

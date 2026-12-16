@@ -4,6 +4,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace flowgate::quota {
 
@@ -20,6 +21,11 @@ struct Policy {
     int maxInFlight = 0; // 零保留旧版仅限 RPM/TPM 的语义。
 };
 
+struct Scope {
+    std::string id;
+    Policy policy;
+};
+
 class Budget {
   public:
     // 一次出队任务对应一张票据。Redis 调用只能发生在工作线程。
@@ -27,7 +33,15 @@ class Budget {
     ~Budget();
     Budget(const Budget &) = delete;
     Budget &operator=(const Budget &) = delete;
-    int reserve(const std::string &body, std::chrono::steady_clock::time_point deadline);
+    bool prepare(const std::string &body);
+    const std::string &model() const {
+        return model_;
+    }
+    int reserve(std::chrono::steady_clock::time_point deadline, const Scope *model,
+                const Scope *provider);
+    const char *deniedScope() const {
+        return deniedScope_;
+    }
     bool concurrencyDenied() const {
         return concurrencyDenied_;
     }
@@ -38,10 +52,11 @@ class Budget {
     void parseUsage(std::string_view json);
     void release(int actual) noexcept;
     const RedisSettings &redis_;
-    Policy policy_;
+    std::vector<Scope> scopes_;
+    std::string model_;
+    int estimate_ = 0;
+    const char *deniedScope_ = "application";
     bool concurrencyDenied_ = false;
-    std::string activeKey_;
-    std::string key_;
     std::string ticket_;
     std::string buffer_;
     bool overflow_ = false;

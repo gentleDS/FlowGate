@@ -40,9 +40,9 @@ class RouteTable {
         std::size_t index() const {
             return index_;
         }
-        void finish(Outcome result) {
+        void finish(Outcome result, long retryAfter = 0) {
             if (auto *owner = std::exchange(owner_, nullptr)) {
-                owner->release(index_, generation_, result);
+                owner->release(index_, generation_, result, retryAfter);
             }
         }
 
@@ -55,8 +55,10 @@ class RouteTable {
         uint64_t generation_;
     };
 
-    explicit RouteTable(std::size_t count) : states_(count) {
-        states_.at(0).weight = 1;
+    explicit RouteTable(std::size_t count, std::vector<uint32_t> initial = {0})
+        : routes_(std::move(initial)), states_(count) {
+        for (auto index : routes_)
+            ++states_.at(index).weight;
     }
 
     bool apply(const rpc::Routes &update) {
@@ -87,11 +89,14 @@ class RouteTable {
         return revision_;
     }
 
-    std::optional<Lease> acquire(Clock::time_point now = Clock::now()) {
+    std::optional<Lease> acquire(Clock::time_point now = Clock::now(),
+                                 uint64_t allowed = UINT64_MAX) {
         std::lock_guard lock(mutex_);
         std::optional<std::size_t> selected;
         for (std::size_t i = 0; i < routes_.size(); ++i) {
             const auto pos = (cursor_ + i) % routes_.size();
+            if (!(allowed & (uint64_t{1} << routes_[pos])))
+                continue;
             const auto &candidate = states_[routes_[pos]];
             if (candidate.probing || now < candidate.retryAt) {
                 continue;
@@ -118,7 +123,7 @@ class RouteTable {
     }
 
   private:
-    void release(std::size_t index, uint64_t generation, Outcome outcome) {
+    void release(std::size_t index, uint64_t generation, Outcome outcome, long retryAfter) {
         std::lock_guard lock(mutex_);
         auto &state = states_[index];
         --state.active;
@@ -127,7 +132,11 @@ class RouteTable {
             return;
         }
         state.probing = false;
-        if (outcome == Outcome::Failed) {
+        if (retryAfter > 0) {
+            ++state.generation;
+            state.failures = 1;
+            state.retryAt = Clock::now() + std::chrono::seconds(retryAfter);
+        } else if (outcome == Outcome::Failed) {
             ++state.generation;
             state.failures = std::min(5u, state.failures + 1);
             state.retryAt =

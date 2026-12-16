@@ -47,7 +47,7 @@ bool reload(const std::string &path, Routes &current) {
     }
     next.set_revision(value);
     while (input >> token) {
-        if (next.indices_size() >= 64 || !number(token, value) || value > 1) {
+        if (next.indices_size() >= 64 || !number(token, value) || value > 63) {
             return false;
         }
         next.add_indices(value);
@@ -101,8 +101,8 @@ int main(int argc, char **argv) {
         routes.set_revision(revision);
         for (int i = 3; i < argc; ++i) {
             uint64_t index = 0;
-            if (!number(argv[i], index) || index > 1) {
-                std::cerr << "upstream index must be 0 or 1\n";
+            if (!number(argv[i], index) || index > 63) {
+                std::cerr << "upstream index must be 0 through 63\n";
                 return 2;
             }
             routes.add_indices(index);

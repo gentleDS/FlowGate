@@ -12,7 +12,8 @@ std::string metricsResponse(const Dispatcher::Stats &stats, const http::Pressure
              << "flowgate_" << name << ' ' << value << '\n';
     };
     emit("waiting", "gauge", "Jobs waiting for a worker.", stats.waiting);
-    emit("active", "gauge", "Admitted jobs, including asynchronous transfers and settlement.", stats.active);
+    emit("active", "gauge", "Admitted jobs, including asynchronous transfers and settlement.",
+         stats.active);
     emit("accepted_total", "counter", "Jobs admitted to a queue.", stats.accepted);
     emit("rejected_total", "counter", "Jobs rejected before admission.", stats.rejected);
     emit("queue_expired_total", "counter", "Jobs removed by the queue timer.", stats.expired);
