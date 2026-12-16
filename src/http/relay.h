@@ -1,7 +1,9 @@
 #pragma once
 
+#include "http/downstream.h"
 #include <chrono>
 #include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
 
@@ -12,12 +14,10 @@ struct Upstream {
     std::string bearer;
 };
 
-// write 的参数只在回调期间有效。false 表示下游关闭或慢读超时，立即中止下载。
-struct Output {
-    std::function<bool(std::string_view)> write;
-    std::function<bool()> cancelled;
-    std::function<void(std::string_view, bool)> observe;
-    bool keepAlive = false;
+struct Timeouts {
+    long connectMs = 2000;
+    long firstMs = 0;
+    long idleMs = 0;
 };
 
 struct Result {
@@ -27,8 +27,27 @@ struct Result {
     bool receivedResponse = false; // 本地错误不算上游探测成功。
 };
 
-Result relay(const Upstream &upstream, const std::string &body, const Output &output,
-             std::chrono::milliseconds timeout);
+struct Transfer {
+    const Upstream &upstream;
+    std::string body;
+    std::shared_ptr<Downstream> output;
+    bool keepAlive;
+    std::chrono::steady_clock::time_point deadline;
+    std::function<void(std::string_view, bool)> observe;
+    std::function<void(Result)> done;
+};
+
+// 独立网络循环独占所有 easy handle 和连接缓存。submit 只投递任务并唤醒循环。
+class Relay {
+  public:
+    Relay(Timeouts timeouts, std::size_t capacity);
+    ~Relay();
+    void submit(Transfer request);
+
+  private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
 
 std::string errorResponse(int status, std::string_view reason);
 

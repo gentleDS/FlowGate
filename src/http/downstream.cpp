@@ -9,7 +9,6 @@ namespace flowgate::http {
 namespace {
 constexpr std::size_t kHighWater = 256 * 1024;
 constexpr std::size_t kLowWater = 64 * 1024;
-constexpr auto kSlowClientTimeout = std::chrono::seconds(3);
 } // namespace
 
 Downstream::Downstream(const muduo::net::TcpConnectionPtr &connection, Resume resume,
@@ -26,48 +25,56 @@ void Downstream::cancel() {
         std::lock_guard lock(mutex_);
         closed_ = true;
     }
-    writable_.notify_one();
 }
 
-bool Downstream::write(std::string_view payload, Clock::time_point deadline) {
+bool Downstream::canResume() const {
+    std::lock_guard lock(mutex_);
+    return pending_ <= kLowWater;
+}
+
+void Downstream::endPause(bool timeout, bool resumed) {
+    std::lock_guard lock(mutex_);
+    if (blocked_) {
+        blocked_ = false;
+        --stats_.blocked;
+        if (timeout)
+            ++stats_.timeouts;
+        if (resumed)
+            ++stats_.resumes;
+    }
+}
+
+Downstream::Status Downstream::tryWrite(std::string_view payload, bool final) {
     auto conn = connection_.lock();
     if (!conn || payload.size() > kHighWater) {
-        return false;
+        return Status::Closed;
     }
     {
-        std::unique_lock lock(mutex_);
-        // 在投递跨线程回调前记账，否则即使 socket 缓冲区很小，待执行队列也可能无限增长。
-        if (!closed_ && pending_ + payload.size() > kHighWater) {
-            const auto until = std::min(deadline, Clock::now() + kSlowClientTimeout);
-            conn->getLoop()->queueInLoop([self = shared_from_this()] { self->onProgress(); });
-            blocked_ = true;
-            ++stats_.pauses;
-            ++stats_.blocked;
-            const bool ready = writable_.wait_until(lock, until, [this, size = payload.size()] {
-                return closed_ || (pending_ <= kLowWater && pending_ + size <= kHighWater);
-            });
-            blocked_ = false;
-            --stats_.blocked;
-            if (!ready) {
-                ++stats_.timeouts;
-                return false;
-            }
-            if (!closed_) {
-                ++stats_.resumes;
-            }
+        std::lock_guard lock(mutex_);
+        if (closed_) {
+            return Status::Closed;
         }
-        if (closed_ || pending_ + payload.size() > kHighWater) {
-            return false;
+        // 为 HTTP 终止块保留空间。暂停时一字节也不接收，恢复后 curl 会重新投递这一段。
+        if (pending_ + payload.size() > kHighWater - (final ? 0 : 5)) {
+            if (final)
+                return Status::Closed;
+            if (!blocked_) {
+                blocked_ = true;
+                ++stats_.pauses;
+                ++stats_.blocked;
+                conn->getLoop()->queueInLoop([self = shared_from_this()] { self->onProgress(); });
+            }
+            return Status::Paused;
         }
         const bool schedule = staging_.empty();
         staging_.append(payload);
         pending_ += payload.size();
         if (!schedule) {
-            return true;
+            return Status::Written;
         }
     }
     conn->getLoop()->queueInLoop([self = shared_from_this()] { self->flush(); });
-    return true;
+    return Status::Written;
 }
 
 void Downstream::flush() {
@@ -102,10 +109,7 @@ void Downstream::onProgress() {
         belowLow = pending_ <= kLowWater;
         empty = pending_ == 0;
     }
-    if (blocked) {
-        if (belowLow) {
-            writable_.notify_one();
-        }
+    if (blocked && !belowLow) {
         // Muduo 仅在完全排空时通知。停读期间按需复查，跨过低水位即可恢复生产。
         // 快速客户端不产生定时器，已有探针时不会重复注册。
         if (socketBytes && !probeScheduled_) {

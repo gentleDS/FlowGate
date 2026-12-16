@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(FlowGate VERSION 0.12.0 LANGUAGES CXX)
+project(FlowGate VERSION 0.13.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -68,6 +68,9 @@ if(BUILD_TESTING)
     add_test(NAME scheduling COMMAND dispatcher_test)
     add_test(NAME gateway COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration.py
              $<TARGET_FILE:flowgate>)
+    add_test(NAME async_relay COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/async_test.py
+             $<TARGET_FILE:flowgate>)
+    set_tests_properties(async_relay PROPERTIES TIMEOUT 20 RESOURCE_LOCK gateway_port)
     add_test(NAME lifecycle COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/lifecycle_test.py
              $<TARGET_FILE:flowgate>)
     add_executable(rpc_test tests/rpc_test.cpp)

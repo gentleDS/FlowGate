@@ -67,6 +67,7 @@ struct Service {
     const Configuration &config;
     Dispatcher &dispatcher;
     flowgate::control::RouteTable &routes;
+    flowgate::http::Relay &relay;
     std::atomic<int> connections{0};
     PressureStats pressure{};
 
@@ -124,9 +125,9 @@ void Service::begin(const TcpConnectionPtr &conn, bool reused) {
 }
 
 void execute(const Configuration &config, flowgate::control::RouteTable &routes,
-             const std::shared_ptr<Downstream> &output, const std::string &body,
-             std::size_t appIndex, Clock::time_point deadline, Clock::time_point queueDeadline,
-             bool keepAlive) {
+             const std::shared_ptr<Downstream> &output, std::string body, std::size_t appIndex,
+             Clock::time_point deadline, Clock::time_point queueDeadline, bool keepAlive,
+             Dispatcher &dispatcher, Dispatcher::Permit permit, flowgate::http::Relay &relay) {
     if (output->cancelled()) {
         return;
     }
@@ -140,42 +141,46 @@ void execute(const Configuration &config, flowgate::control::RouteTable &routes,
     if (!lease) {
         return fail(503, "no healthy upstream");
     }
-    flowgate::http::Output sink{
-        [output, deadline](std::string_view chunk) { return output->write(chunk, deadline); },
-        [output] { return output->cancelled(); },
-        {},
-        keepAlive};
+    auto route = std::make_shared<flowgate::control::RouteTable::Lease>(std::move(*lease));
+    flowgate::http::Transfer transfer{
+        config.upstreams[route->index()], std::move(body), output, keepAlive, deadline, {}, {}};
+    std::function<void(bool)> settle;
 #ifdef FLOWGATE_REDIS
     const auto &app = config.applications[appIndex];
-    flowgate::quota::Budget budget(config.redis, app.budget, app.id);
-    const auto status = budget.reserve(body, deadline);
+    auto budget = std::make_shared<flowgate::quota::Budget>(config.redis, app.budget, app.id);
+    const auto status = budget->reserve(transfer.body, deadline);
     if (status != 200) {
         if (status == 504) {
             return fail(504, "request timeout");
         }
-        if (budget.concurrencyDenied()) {
+        if (budget->concurrencyDenied()) {
             return fail(429, "application concurrency exceeded");
         }
         return fail(status, status == 400   ? "invalid output token limit or candidate count"
                             : status == 429 ? "application quota exceeded"
                                             : "quota service unavailable");
     }
-    sink.observe = [&](std::string_view bytes, bool streaming) {
-        budget.observe(bytes, streaming);
+    transfer.observe = [budget](std::string_view bytes, bool streaming) {
+        budget->observe(bytes, streaming);
     };
+    settle = [budget](bool completed) { budget->settle(completed); };
 #else
     (void)appIndex;
 #endif
-    auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now());
-    auto result = flowgate::http::relay(config.upstreams[lease->index()], body, sink, remaining);
-    using Outcome = flowgate::control::RouteTable::Outcome;
-    lease->finish(result.upstreamFailed     ? Outcome::Failed
-                  : result.receivedResponse ? Outcome::Healthy
-                                            : Outcome::Neutral);
-#ifdef FLOWGATE_REDIS
-    budget.settle(result.receivedResponse && !result.upstreamFailed);
-#endif
-    output->finish(result.complete, result.reusable);
+    transfer.done = [route, output, settle = std::move(settle), &dispatcher,
+                     permit = std::move(permit)](flowgate::http::Result result) mutable {
+        using Outcome = flowgate::control::RouteTable::Outcome;
+        route->finish(result.upstreamFailed     ? Outcome::Failed
+                      : result.receivedResponse ? Outcome::Healthy
+                                                : Outcome::Neutral);
+        // Redis 结算交回工作线程，避免一次慢查询阻塞整个 curl 事件循环。
+        dispatcher.complete(std::move(permit), [output, settle = std::move(settle), result] {
+            output->finish(result.complete, result.reusable);
+            if (settle)
+                settle(result.receivedResponse && !result.upstreamFailed);
+        });
+    };
+    relay.submit(std::move(transfer));
 }
 
 void Service::onRequest(const TcpConnectionPtr &conn, muduo::net::Buffer *input) {
@@ -241,11 +246,12 @@ void Service::onRequest(const TcpConnectionPtr &conn, muduo::net::Buffer *input)
     const auto delay = std::min(config.queueTimeoutMs, config.requestTimeoutMs);
     const auto queueDeadline = now + std::chrono::milliseconds(delay);
     const bool keepAlive = request.version() == 11 && request.keep_alive();
-    session->ticket =
-        dispatcher.submit(*appIndex, [output = session->output, body = std::move(request.body()),
-                                      this, keepAlive, deadline, queueDeadline, index = *appIndex] {
+    session->ticket = dispatcher.submitAsync(
+        *appIndex, [output = session->output, body = std::move(request.body()), this, keepAlive,
+                    deadline, queueDeadline, index = *appIndex](Dispatcher::Permit permit) mutable {
             try {
-                execute(config, routes, output, body, index, deadline, queueDeadline, keepAlive);
+                execute(config, routes, output, std::move(body), index, deadline, queueDeadline,
+                        keepAlive, dispatcher, std::move(permit), relay);
             } catch (const std::exception &) {
                 output->finish(false);
             }
@@ -277,8 +283,9 @@ int main() {
     {
         muduo::net::EventLoop loop;
         flowgate::control::RouteTable routes(config.upstreams.size());
+        flowgate::http::Relay relay(config.timeouts, config.limits.capacity());
         flowgate::Dispatcher dispatcher(config.limits, config.schedulingLimits());
-        Service service{config, dispatcher, routes};
+        Service service{config, dispatcher, routes, relay};
         muduo::net::TcpServer server(
             &loop, muduo::net::InetAddress(config.listenPort, !config.listenAll), "FlowGate");
         flowgate::control::Plane plane(loop, config.node, dispatcher, routes);

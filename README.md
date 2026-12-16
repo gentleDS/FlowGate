@@ -2,11 +2,11 @@
 
 面向在线对话、Agent 和离线批处理的 C++20 网关。多个应用使用独立密钥共享模型上游，按应用控制并发、排队和请求预算，支持 HTTP/1.1 与 SSE。
 
-**当前版本 v0.12.0** · [慢客户端背压与低水位恢复](docs/releases/v0.12/README.md)
+**当前版本 v0.13.0** · [异步上游连接池与分阶段超时](docs/releases/v0.13/README.md)
 
 | 入口 | 工作内容 |
 |---|---|
-| flowgate | Muduo 接入 → 应用凭据 → 有界队列 → 可选 Redis 配额 → 工作线程复用上游连接 → SSE 分块转发 |
+| flowgate | Muduo 接入 → 应用凭据 → 有界队列 → 可选 Redis 配额 → libcurl Multi 异步连接池 → SSE 分块转发 |
 | flow-controller | Krpc 状态上报与版本化路由下发，支持 ZooKeeper 发现、多控制端连接和热更新 |
 | flowbench | 真实 HTTP 请求回放，比较在线与批量任务的首事件等待 |
 
@@ -25,6 +25,7 @@
 - [v0.10.0 跨网关并发限制与名额回收](docs/releases/v0.10/README.md)
 - [v0.11.0 多控制端同步与跨容器服务发现](docs/releases/v0.11/README.md)
 - [v0.12.0 慢客户端背压与低水位恢复](docs/releases/v0.12/README.md)
+- [v0.13.0 异步上游连接池与分阶段超时](docs/releases/v0.13/README.md)
 - [源码复用记录](NOTICE.md)
 
 ## 从源码验证

@@ -2,9 +2,15 @@
 
 #include <curl/curl.h>
 
+#include <algorithm>
 #include <charconv>
+#include <cstdio>
+#include <deque>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
+#include <thread>
+#include <unordered_map>
 
 namespace flowgate::http {
 namespace {
@@ -24,52 +30,6 @@ std::string responseHead(CURL *handle, bool keepAlive, bool &bodyAllowed) {
            "\r\n" + framing + "Connection: " + (keepAlive ? "keep-alive" : "close") + "\r\n\r\n";
 }
 
-struct Exchange {
-    CURL *handle;
-    const Output &output;
-    bool started = false;
-    std::string frame;
-    bool streaming = false;
-    bool bodyAllowed = true;
-
-    // 每个回调块是字节片段，既不按换行拆 JSON，也不假设它恰好是一条 SSE 事件。
-    bool send(std::string_view bytes) {
-        frame.clear();
-        if (!started) {
-            frame = responseHead(handle, output.keepAlive, bodyAllowed);
-            streaming = frame.find("text/event-stream") != std::string::npos;
-            started = true;
-        }
-        if (!bodyAllowed) {
-            return bytes.empty() && output.write(frame);
-        }
-        if (output.observe && !bytes.empty()) {
-            output.observe(bytes, streaming);
-        }
-        char length[32];
-        auto result = std::to_chars(length, length + sizeof(length), bytes.size(), 16);
-        frame.append(length, result.ptr);
-        frame.append("\r\n").append(bytes).append("\r\n");
-        return output.write(frame);
-    }
-};
-
-size_t receive(char *data, size_t size, size_t count, void *context) noexcept {
-    const auto n = size * count;
-    try {
-        if (n && static_cast<Exchange *>(context)->send({data, n})) {
-            return n;
-        }
-    } catch (...) {
-        // 异常不能跨越 libcurl 的 C 回调边界。
-    }
-    return 0;
-}
-
-int progress(void *context, curl_off_t, curl_off_t, curl_off_t, curl_off_t) noexcept {
-    return static_cast<const Output *>(context)->cancelled() ? 1 : 0;
-}
-
 struct Headers {
     curl_slist *list = nullptr;
     ~Headers() {
@@ -85,6 +45,111 @@ struct Headers {
     }
 };
 
+using Clock = std::chrono::steady_clock;
+using namespace std::chrono_literals;
+
+struct Exchange {
+    Transfer request;
+    Headers headers;
+    std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> easy{curl_easy_init(), curl_easy_cleanup};
+    Clock::time_point last = Clock::now();
+    Clock::time_point pausedAt{};
+    bool started = false;
+    bool streaming = false;
+    bool bodyAllowed = true;
+    std::string frame;
+
+    explicit Exchange(Transfer transfer) : request(std::move(transfer)) {}
+
+    Downstream::Status send(std::string_view bytes) {
+        frame.clear();
+        if (!started) {
+            frame = responseHead(easy.get(), request.keepAlive, bodyAllowed);
+            streaming = frame.find("text/event-stream") != std::string::npos;
+        }
+        if (bodyAllowed) {
+            char length[32];
+            auto result = std::to_chars(length, length + sizeof(length), bytes.size(), 16);
+            frame.append(length, result.ptr);
+            frame.append("\r\n").append(bytes).append("\r\n");
+        }
+        const auto status = request.output->tryWrite(frame, bytes.empty());
+        if (status == Downstream::Status::Written) {
+            started = true;
+            last = Clock::now();
+            // curl 解暂停会重放未消费的回调，只有已入队的数据参与一次用量解析。
+            if (request.observe && !bytes.empty())
+                request.observe(bytes, streaming);
+        } else if (status == Downstream::Status::Paused) {
+            pausedAt = Clock::now();
+        }
+        return status;
+    }
+
+    static size_t receive(char *data, size_t size, size_t count, void *context) noexcept {
+        const auto n = size * count;
+        if (!n)
+            return 0;
+        try {
+            auto status = static_cast<Exchange *>(context)->send({data, n});
+            if (status == Downstream::Status::Paused)
+                return CURL_WRITEFUNC_PAUSE;
+            if (status == Downstream::Status::Written)
+                return n;
+        } catch (...) {
+            // 异常不能跨越 C 接口。
+        }
+        return 0;
+    }
+
+    void configure(const Timeouts &timeouts) {
+        if (!easy)
+            throw std::bad_alloc();
+        headers.add("Content-Type: application/json");
+        headers.add("Accept: application/json, text/event-stream");
+        headers.add("Expect:");
+        if (!request.upstream.bearer.empty()) {
+            headers.add("Authorization: Bearer " + request.upstream.bearer);
+        }
+        auto set = [&](CURLoption key, auto value) {
+            if (curl_easy_setopt(easy.get(), key, value) != CURLE_OK)
+                throw std::runtime_error("curl option unavailable");
+        };
+        set(CURLOPT_URL, request.upstream.endpoint.c_str());
+        set(CURLOPT_PROTOCOLS_STR, "http,https");
+        set(CURLOPT_NOSIGNAL, 1L);
+        set(CURLOPT_TCP_KEEPALIVE, 1L);
+        set(CURLOPT_MAXAGE_CONN, 60L);
+        set(CURLOPT_HTTPHEADER, headers.list);
+        set(CURLOPT_POSTFIELDS, request.body.data());
+        set(CURLOPT_POSTFIELDSIZE, static_cast<long>(request.body.size()));
+        set(CURLOPT_CONNECTTIMEOUT_MS, timeouts.connectMs);
+        const auto remaining =
+            std::chrono::duration_cast<std::chrono::milliseconds>(request.deadline - Clock::now())
+                .count();
+        set(CURLOPT_TIMEOUT_MS, std::max(1L, static_cast<long>(remaining)));
+        set(CURLOPT_WRITEFUNCTION, &receive);
+        set(CURLOPT_WRITEDATA, this);
+    }
+
+    Result result(CURLcode code, bool local) {
+        if (request.output->cancelled())
+            return {false, false};
+        if (code == CURLE_OK) {
+            long status = 0;
+            curl_easy_getinfo(easy.get(), CURLINFO_RESPONSE_CODE, &status);
+            return {send({}) == Downstream::Status::Written, status >= 500, request.keepAlive,
+                    true};
+        }
+        const bool failed = !local && code != CURLE_WRITE_ERROR;
+        if (started)
+            return {false, failed};
+        const auto error = code == CURLE_OPERATION_TIMEDOUT ? errorResponse(504, "upstream timeout")
+                           : local ? errorResponse(503, "relay unavailable")
+                                   : errorResponse(502, "upstream error");
+        return {request.output->write(error), failed};
+    }
+};
 } // namespace
 
 std::string errorResponse(int status, std::string_view reason) {
@@ -95,60 +160,129 @@ std::string errorResponse(int status, std::string_view reason) {
            std::to_string(body.size()) + "\r\n\r\n" + body;
 }
 
-Result relay(const Upstream &upstream, const std::string &body, const Output &output,
-             std::chrono::milliseconds timeout) {
-    if (output.cancelled()) {
-        return {false, false};
-    }
-    if (timeout.count() <= 0) {
-        return {output.write(errorResponse(504, "queue timeout")), false};
-    }
-    // 一个线程只操作自己的 easy handle。reset 清理请求参数，保留该线程的连接缓存。
-    thread_local std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> client(curl_easy_init(),
-                                                                            curl_easy_cleanup);
-    auto *handle = client.get();
-    if (!handle) {
-        return {output.write(errorResponse(503, "upstream unavailable")), false};
-    }
-    curl_easy_reset(handle);
-    Headers headers;
-    headers.add("Content-Type: application/json");
-    headers.add("Accept: application/json, text/event-stream");
-    headers.add("Expect:");
-    if (!upstream.bearer.empty()) {
-        headers.add("Authorization: Bearer " + upstream.bearer);
-    }
-    Exchange exchange{handle, output, false, {}};
-    curl_easy_setopt(handle, CURLOPT_URL, upstream.endpoint.c_str());
-    curl_easy_setopt(handle, CURLOPT_PROTOCOLS_STR, "http,https");
-    // 单工作线程复用固定数量的上游连接，闲置过久则重新建连。
-    curl_easy_setopt(handle, CURLOPT_MAXCONNECTS, 8L);
-    curl_easy_setopt(handle, CURLOPT_MAXAGE_CONN, 60L);
-    curl_easy_setopt(handle, CURLOPT_TCP_KEEPALIVE, 1L);
-    curl_easy_setopt(handle, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(handle, CURLOPT_HTTPHEADER, headers.list);
-    curl_easy_setopt(handle, CURLOPT_POSTFIELDS, body.data());
-    curl_easy_setopt(handle, CURLOPT_POSTFIELDSIZE, static_cast<long>(body.size()));
-    curl_easy_setopt(handle, CURLOPT_CONNECTTIMEOUT_MS, 2000L);
-    curl_easy_setopt(handle, CURLOPT_TIMEOUT_MS, static_cast<long>(timeout.count()));
-    curl_easy_setopt(handle, CURLOPT_WRITEFUNCTION, receive);
-    curl_easy_setopt(handle, CURLOPT_WRITEDATA, &exchange);
-    curl_easy_setopt(handle, CURLOPT_XFERINFOFUNCTION, progress);
-    curl_easy_setopt(handle, CURLOPT_XFERINFODATA, &output);
-    curl_easy_setopt(handle, CURLOPT_NOPROGRESS, 0L);
-    const auto code = curl_easy_perform(handle);
-    if (code == CURLE_OK) {
-        long status = 0;
-        curl_easy_getinfo(handle, CURLINFO_RESPONSE_CODE, &status);
-        return {exchange.send({}), status >= 500, output.keepAlive,
-                true}; // 仅完整响应才有 HTTP chunked 终止块。
-    }
-    if (exchange.started || output.cancelled()) {
-        return {false, !output.cancelled() && code != CURLE_WRITE_ERROR};
-    }
-    return {output.write(code == CURLE_OPERATION_TIMEDOUT ? errorResponse(504, "upstream timeout")
-                                                          : errorResponse(502, "upstream error")),
-            true};
-}
+struct Relay::Impl {
+    const Timeouts timeouts;
+    std::unique_ptr<CURLM, decltype(&curl_multi_cleanup)> multi{curl_multi_init(),
+                                                                curl_multi_cleanup};
+    std::mutex mutex;
+    std::deque<Transfer> pending;
+    std::unordered_map<CURL *, std::unique_ptr<Exchange>> active;
+    std::jthread thread;
 
+    Impl(Timeouts settings, long capacity) : timeouts(settings) {
+        if (!multi ||
+            curl_multi_setopt(multi.get(), CURLMOPT_MAX_TOTAL_CONNECTIONS, capacity) != CURLM_OK ||
+            curl_multi_setopt(multi.get(), CURLMOPT_MAXCONNECTS, capacity) != CURLM_OK) {
+            throw std::runtime_error("cannot initialize curl pool");
+        }
+        thread = std::jthread([this](std::stop_token stop) { run(stop); });
+    }
+    ~Impl() {
+        thread.request_stop();
+        curl_multi_wakeup(multi.get());
+        thread.join();
+    }
+
+    void accept() {
+        std::deque<Transfer> batch;
+        {
+            std::lock_guard lock(mutex);
+            batch.swap(pending);
+        }
+        for (auto &request : batch) {
+            auto exchange = std::make_unique<Exchange>(std::move(request));
+            auto &transfer = exchange->request;
+            if (transfer.output->cancelled() || Clock::now() >= transfer.deadline) {
+                bool sent = !transfer.output->cancelled() &&
+                            transfer.output->write(errorResponse(504, "request timeout"));
+                transfer.done({sent, false});
+                continue;
+            }
+            try {
+                exchange->configure(timeouts);
+            } catch (const std::exception &) {
+                transfer.done(exchange->result(CURLE_FAILED_INIT, true));
+                continue;
+            }
+            auto *handle = exchange->easy.get();
+            if (curl_multi_add_handle(multi.get(), handle) != CURLM_OK) {
+                transfer.done(exchange->result(CURLE_FAILED_INIT, true));
+                continue;
+            }
+            active.emplace(handle, std::move(exchange));
+        }
+    }
+
+    void finish(CURL *handle, CURLcode code, bool local = false) {
+        auto node = active.extract(handle);
+        if (node.empty())
+            return;
+        curl_multi_remove_handle(multi.get(), handle);
+        auto &exchange = *node.mapped();
+        exchange.request.output->endPause(code == CURLE_OPERATION_TIMEDOUT, false);
+        exchange.request.done(exchange.result(code, local));
+    }
+
+    // 暂停只影响当前 easy handle。下游等待不计入上游空闲时长，仍受总时限约束。
+    void checkDeadlines() {
+        const auto now = Clock::now();
+        for (auto it = active.begin(); it != active.end();) {
+            auto &[handle, entry] = *it++;
+            auto &x = *entry;
+            auto &out = x.request.output;
+            if (out->cancelled()) {
+                finish(handle, CURLE_ABORTED_BY_CALLBACK, true);
+            } else if (x.pausedAt != Clock::time_point{}) {
+                if (now >= x.request.deadline || now - x.pausedAt >= 3s) {
+                    finish(handle, CURLE_OPERATION_TIMEDOUT, true);
+                } else if (out->canResume()) {
+                    out->endPause(false, true);
+                    x.pausedAt = {};
+                    x.last = now;
+                    // 可能同步重入 receive，必须在解暂停前更新状态。
+                    if (curl_easy_pause(handle, CURLPAUSE_CONT) != CURLE_OK)
+                        finish(handle, CURLE_WRITE_ERROR, true);
+                }
+            } else {
+                const auto limit = x.started ? timeouts.idleMs : timeouts.firstMs;
+                if (now >= x.request.deadline ||
+                    (limit && now - x.last >= std::chrono::milliseconds(limit)))
+                    finish(handle, CURLE_OPERATION_TIMEDOUT);
+            }
+        }
+    }
+
+    void run(std::stop_token stop) {
+        while (!stop.stop_requested()) {
+            accept();
+            int running = 0;
+            if (curl_multi_perform(multi.get(), &running) != CURLM_OK) {
+                while (!active.empty())
+                    finish(active.begin()->first, CURLE_FAILED_INIT, true);
+            }
+            int left = 0;
+            while (auto *message = curl_multi_info_read(multi.get(), &left)) {
+                if (message->msg == CURLMSG_DONE)
+                    finish(message->easy_handle, message->data.result);
+            }
+            checkDeadlines();
+            // 有在途请求时限制取消延迟，空闲时靠跨线程 wakeup 唤醒。
+            curl_multi_poll(multi.get(), nullptr, 0, active.empty() ? 1000 : 20, nullptr);
+        }
+        accept();
+        while (!active.empty())
+            finish(active.begin()->first, CURLE_ABORTED_BY_CALLBACK, true);
+    }
+};
+
+Relay::Relay(Timeouts timeouts, std::size_t capacity)
+    : impl_(std::make_unique<Impl>(timeouts, static_cast<long>(capacity))) {}
+Relay::~Relay() = default;
+void Relay::submit(Transfer request) {
+    {
+        std::lock_guard lock(impl_->mutex);
+        impl_->pending.push_back(std::move(request));
+    }
+    curl_multi_wakeup(impl_->multi.get());
+}
 } // namespace flowgate::http

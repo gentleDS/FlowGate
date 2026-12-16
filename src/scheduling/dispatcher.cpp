@@ -9,15 +9,15 @@ namespace flowgate {
 
 Dispatcher::Dispatcher(Limits limits, std::vector<AppLimits> applications) : limits_(limits) {
     if (limits.workers == 0 || limits.waitingPerLane == 0 || limits.batchConcurrency == 0 ||
-        limits.batchConcurrency > limits.workers || limits.interactiveWeight == 0) {
+        limits.batchConcurrency > limits.capacity() || limits.interactiveWeight == 0) {
         throw std::invalid_argument("invalid dispatcher limits");
     }
     if (applications.empty()) {
-        applications = {{Lane::Interactive, limits.workers, limits.waitingPerLane},
-                        {Lane::Batch, limits.workers, limits.waitingPerLane}};
+        applications = {{Lane::Interactive, limits.capacity(), limits.waitingPerLane},
+                        {Lane::Batch, limits.capacity(), limits.waitingPerLane}};
     }
     for (const auto &app : applications) {
-        if (!app.concurrency || app.concurrency > limits.workers || !app.waiting ||
+        if (!app.concurrency || app.concurrency > limits.capacity() || !app.waiting ||
             app.waiting > limits.waitingPerLane) {
             throw std::invalid_argument("invalid application limits");
         }
@@ -41,6 +41,13 @@ Dispatcher::~Dispatcher() {
 }
 
 Dispatcher::Ticket Dispatcher::submit(std::size_t application, Job job) {
+    if (!job) {
+        return submitAsync(application, {});
+    }
+    return submitAsync(application, [job = std::move(job)](Permit) { job(); });
+}
+
+Dispatcher::Ticket Dispatcher::submitAsync(std::size_t application, AsyncJob job) {
     Ticket ticket;
     {
         std::lock_guard lock(mutex_);
@@ -68,7 +75,7 @@ Dispatcher::Ticket Dispatcher::submit(std::size_t application, Job job) {
 bool Dispatcher::withdraw(Ticket ticket, Reason reason) {
     // 两队长度都有上限。与 work() 在同一把锁下移除，保证只有一方获得执行权。
     // job 可能捕获大请求体或带析构回调的对象，移出后在锁外释放。
-    Job abandoned;
+    AsyncJob abandoned;
     std::lock_guard lock(mutex_);
     for (auto *queue : {&interactive_, &batch_}) {
         auto it = std::find_if(queue->begin(), queue->end(),
@@ -122,15 +129,59 @@ Dispatcher::Queue::iterator Dispatcher::candidate(Queue &queue) {
     return best;
 }
 
+Dispatcher::Slot::~Slot() {
+    std::lock_guard lock(owner_.mutex_);
+    --owner_.counters_.active;
+    ++owner_.counters_.finished;
+    --owner_.apps_[application_].active;
+    if (batch_) {
+        --owner_.activeBatch_;
+    }
+    if (owner_.closing_) {
+        owner_.changed_.notify_all();
+    } else {
+        owner_.changed_.notify_one();
+    }
+}
+
+void Dispatcher::complete(Permit permit, Job job) {
+    {
+        std::lock_guard lock(mutex_);
+        completions_.emplace_back([guard = std::move(permit), job = std::move(job)] { job(); });
+    }
+    changed_.notify_one();
+}
+
 void Dispatcher::work(std::stop_token stop) {
     for (;;) {
         std::unique_lock lock(mutex_);
         Queue::iterator online, batch;
-        changed_.wait(lock, stop, [&] {
+        const bool awake = changed_.wait(lock, stop, [&] {
+            if (!completions_.empty() ||
+                (closing_ && !counters_.active && interactive_.empty() && batch_.empty())) {
+                return true;
+            }
+            if (counters_.active >= limits_.capacity()) {
+                return false;
+            }
             online = candidate(interactive_);
             batch = activeBatch_ < limits_.batchConcurrency ? candidate(batch_) : batch_.end();
-            return closing_ || online != interactive_.end() || batch != batch_.end();
+            return online != interactive_.end() || batch != batch_.end();
         });
+        if (!awake || (closing_ && !counters_.active && interactive_.empty() && batch_.empty())) {
+            return;
+        }
+        if (!completions_.empty()) {
+            auto finish = std::move(completions_.front());
+            completions_.pop_front();
+            lock.unlock();
+            try {
+                finish();
+            } catch (...) {
+                std::fputs("flowgate: completion failed\n", stderr);
+            }
+            continue;
+        }
         const bool hasOnline = online != interactive_.end();
         const bool hasBatch = batch != batch_.end();
         if (!hasOnline && !hasBatch) {
@@ -149,7 +200,8 @@ void Dispatcher::work(std::stop_token stop) {
         --app.waiting;
         ++app.active;
         app.lastTurn = ++turns_;
-        Job job = std::move(selected->job);
+        auto permit = std::make_shared<Slot>(*this, selected->application, takeBatch);
+        auto job = std::move(selected->job);
         pending.erase(selected);
         ++counters_.active;
         if (takeBatch) {
@@ -159,22 +211,11 @@ void Dispatcher::work(std::stop_token stop) {
 
         // 绝不能带着队列锁做网络 I/O，否则慢上游会阻塞所有入队操作。
         try {
-            job();
+            job(std::move(permit));
         } catch (...) {
             // 单个任务异常不应终止线程池，网关任务自行向请求方返回错误。
             std::fputs("flowgate: unhandled worker exception\n", stderr);
         }
-        lock.lock();
-        --counters_.active;
-        ++counters_.finished;
-        if (takeBatch) {
-            --activeBatch_;
-        }
-        --app.active;
-        changed_.notify_one();
-        // 在释放任务捕获的对象之前解锁，析构回调也可以安全读取 stats()。
-        lock.unlock();
     }
 }
-
 } // namespace flowgate

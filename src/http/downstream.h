@@ -4,7 +4,7 @@
 
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
+
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -21,13 +21,19 @@ struct PressureStats {
     std::atomic<uint64_t> blocked{0};
 };
 
-// 工作线程只能调用 write/finish/cancelled，Muduo 连接和 outputBuffer 仅由 I/O 线程访问。
+// 写入只投递数据，Muduo 连接和 outputBuffer 仅由 I/O 线程访问。
 class Downstream : public std::enable_shared_from_this<Downstream> {
   public:
     using Resume = std::function<void(const muduo::net::TcpConnectionPtr &)>;
     Downstream(const muduo::net::TcpConnectionPtr &connection, Resume resume, PressureStats &stats);
     using Clock = std::chrono::steady_clock;
-    bool write(std::string_view payload, Clock::time_point deadline = Clock::time_point::max());
+    enum class Status { Written, Paused, Closed };
+    Status tryWrite(std::string_view payload, bool final = false);
+    bool write(std::string_view payload) {
+        return tryWrite(payload, true) == Status::Written;
+    }
+    bool canResume() const;
+    void endPause(bool timeout, bool resumed);
     bool cancelled() const;
     void finish(bool complete, bool reusable = false);
 
@@ -47,7 +53,7 @@ class Downstream : public std::enable_shared_from_this<Downstream> {
     std::weak_ptr<muduo::net::TcpConnection> connection_;
     bool blocked_ = false; // mutex_ 保护，每条响应只有一个生产者
     mutable std::mutex mutex_;
-    std::condition_variable writable_;
+
     std::size_t pending_ = 0; // 含尚未被 EventLoop 消费的字节
     bool closed_ = false;
 };

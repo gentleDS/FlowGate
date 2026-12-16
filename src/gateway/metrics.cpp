@@ -12,14 +12,14 @@ std::string metricsResponse(const Dispatcher::Stats &stats, const http::Pressure
              << "flowgate_" << name << ' ' << value << '\n';
     };
     emit("waiting", "gauge", "Jobs waiting for a worker.", stats.waiting);
-    emit("active", "gauge", "Jobs currently held by workers.", stats.active);
+    emit("active", "gauge", "Admitted jobs, including asynchronous transfers and settlement.", stats.active);
     emit("accepted_total", "counter", "Jobs admitted to a queue.", stats.accepted);
     emit("rejected_total", "counter", "Jobs rejected before admission.", stats.rejected);
     emit("queue_expired_total", "counter", "Jobs removed by the queue timer.", stats.expired);
     emit("queue_cancelled_total", "counter", "Queued jobs removed on disconnect.",
          stats.disconnected);
     emit("finished_total", "counter", "Worker jobs finished, including errors.", stats.finished);
-    emit("downstream_blocked", "gauge", "Workers paused by downstream backpressure.",
+    emit("downstream_blocked", "gauge", "Transfers paused by downstream backpressure.",
          pressure.blocked.load());
     emit("downstream_pauses_total", "counter", "High-water pauses.", pressure.pauses.load());
     emit("downstream_resumes_total", "counter", "Writes resumed below low water.",

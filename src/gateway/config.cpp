@@ -87,9 +87,16 @@ bool Configuration::load() {
         !positiveSetting("FG_MAX_CONNECTIONS", maxConnections) || maxConnections > 65536) {
         return false;
     }
-    limits.batchConcurrency = std::max<std::size_t>(1, limits.workers - 1);
+    if (!positiveSetting("FG_MAX_INFLIGHT", limits.maxActive) || limits.maxActive > 4096 ||
+        !positiveSetting("FG_CONNECT_TIMEOUT_MS", timeouts.connectMs) ||
+        !positiveSetting("FG_FIRST_BYTE_TIMEOUT_MS", timeouts.firstMs) ||
+        !positiveSetting("FG_IDLE_TIMEOUT_MS", timeouts.idleMs) || timeouts.connectMs > 3600000 ||
+        timeouts.firstMs > 3600000 || timeouts.idleMs > 3600000) {
+        return false;
+    }
+    limits.batchConcurrency = std::max<std::size_t>(1, limits.capacity() - 1);
     if (!positiveSetting("FG_BATCH_CONCURRENCY", limits.batchConcurrency) ||
-        limits.batchConcurrency > limits.workers ||
+        limits.batchConcurrency > limits.capacity() ||
         !positiveSetting("FG_CHAT_WEIGHT", limits.interactiveWeight) ||
         limits.interactiveWeight > 100) {
         return false;
@@ -166,9 +173,9 @@ bool Configuration::loadApplications(quota::Policy policy) {
     };
     auto file = setting("FG_APPS_FILE");
     if (file.empty()) {
-        return add({"chat", policy, {Lane::Interactive, limits.workers, limits.waitingPerLane}},
+        return add({"chat", policy, {Lane::Interactive, limits.capacity(), limits.waitingPerLane}},
                    "FG_CHAT_KEY") &&
-               add({"batch", policy, {Lane::Batch, limits.workers, limits.waitingPerLane}},
+               add({"batch", policy, {Lane::Batch, limits.capacity(), limits.waitingPerLane}},
                    "FG_BATCH_KEY");
     }
     if (limits.fifoBaseline || std::getenv("FG_CHAT_KEY") || std::getenv("FG_BATCH_KEY") ||
@@ -191,7 +198,7 @@ bool Configuration::loadApplications(quota::Policy policy) {
             id.size() > 48 ||
             id.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != std::string::npos ||
             !names.insert(id).second || names.size() > 256 || (lane != "chat" && lane != "batch") ||
-            !cap.concurrency || cap.concurrency > limits.workers || !cap.waiting ||
+            !cap.concurrency || cap.concurrency > limits.capacity() || !cap.waiting ||
             cap.waiting > limits.waitingPerLane) {
             return false;
         }

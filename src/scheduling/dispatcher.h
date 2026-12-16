@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <utility>
@@ -26,13 +27,31 @@ struct Limits {
     std::size_t batchConcurrency = 3;
     std::size_t interactiveWeight = 3;
     bool fifoBaseline = false;
+    std::size_t maxActive = 0;
+    std::size_t capacity() const {
+        return maxActive ? maxActive : workers;
+    }
 };
 
-// 两组队列共用固定工作线程。每个 Job 只在一个工作线程执行，
-// 返回即释放本次并发名额。调用方负责处理自己的业务异常。
+// 业务线程负责准入和结算。在途名额随异步请求存活，不能在提交到网络循环后提前归还。
 class Dispatcher {
   public:
     using Job = std::function<void()>;
+    class Slot {
+      public:
+        Slot(Dispatcher &owner, std::size_t application, bool batch)
+            : owner_(owner), application_(application), batch_(batch) {}
+        Slot(const Slot &) = delete;
+        Slot &operator=(const Slot &) = delete;
+        ~Slot();
+
+      private:
+        Dispatcher &owner_;
+        std::size_t application_;
+        bool batch_;
+    };
+    using Permit = std::shared_ptr<Slot>;
+    using AsyncJob = std::function<void(Permit)>;
     using Ticket = std::uint64_t;
     static constexpr Ticket rejected = 0;
 
@@ -43,6 +62,9 @@ class Dispatcher {
     Dispatcher &operator=(const Dispatcher &) = delete;
 
     // 不等待空位。只有尚未被工作线程取走的票据才能撤回。
+    Ticket submitAsync(std::size_t application, AsyncJob job);
+    // 每个在途请求至多回投一次，优先于新任务，避免满载时结算无法执行。
+    void complete(Permit permit, Job job);
     Ticket submit(std::size_t application, Job job);
     // 用于默认的在线、批量双应用配置。
     Ticket submit(Lane lane, Job job) {
@@ -71,7 +93,7 @@ class Dispatcher {
     std::condition_variable_any changed_;
     struct Entry {
         Ticket ticket;
-        Job job;
+        AsyncJob job;
         std::size_t application;
     };
     struct AppState {
@@ -81,6 +103,7 @@ class Dispatcher {
         std::uint64_t lastTurn = 0;
     };
     using Queue = std::deque<Entry>;
+    std::deque<Job> completions_;
     Queue::iterator candidate(Queue &queue);
     std::vector<AppState> apps_;
     std::uint64_t turns_ = 0;

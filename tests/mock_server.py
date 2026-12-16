@@ -22,6 +22,10 @@ class ModelHandler(BaseHTTPRequestHandler):
             return
         with self.server.calls_lock:
             self.server.calls += 1
+        if data.get("hold_headers"):
+            self.server.release.wait(timeout=3)
+            self.close_connection = True
+            return
         if data.get("stream"):
             if data.get("bench"):
                 time.sleep(0.15 if data["bench"] == "batch" else 0.015)

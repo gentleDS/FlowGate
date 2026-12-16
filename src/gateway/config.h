@@ -35,6 +35,7 @@ struct Configuration {
     int queueTimeoutMs = 30000;
     int requestTimeoutMs = 30000;
     Limits limits;
+    http::Timeouts timeouts;
 
     bool load();
     std::vector<AppLimits> schedulingLimits() const;
