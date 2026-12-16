@@ -22,6 +22,7 @@ namespace {
 namespace http = boost::beast::http;
 using namespace std::chrono_literals;
 using flowgate::http::Downstream;
+using flowgate::http::PressureStats;
 using muduo::net::TcpConnectionPtr;
 using Clock = std::chrono::steady_clock;
 
@@ -38,8 +39,8 @@ void reject(const TcpConnectionPtr &conn, int status, std::string_view reason) {
 // 每轮请求独立创建 Session，连接可复用。Session 只归所属 EventLoop 访问；
 // 跨线程传递独立的 body 与 Downstream，避免线程池持有解析器或 Muduo 输入缓冲区。
 struct Session {
-    Session(const TcpConnectionPtr &conn, Downstream::Resume resume)
-        : output(std::make_shared<Downstream>(conn, std::move(resume))) {
+    Session(const TcpConnectionPtr &conn, Downstream::Resume resume, PressureStats &stats)
+        : output(std::make_shared<Downstream>(conn, std::move(resume), stats)) {
         parser.header_limit(16 * 1024);
         parser.body_limit(1024 * 1024);
         parser.eager(true);
@@ -67,6 +68,7 @@ struct Service {
     Dispatcher &dispatcher;
     flowgate::control::RouteTable &routes;
     std::atomic<int> connections{0};
+    PressureStats pressure{};
 
     void connectionChanged(const TcpConnectionPtr &conn);
     void begin(const TcpConnectionPtr &conn, bool reused);
@@ -96,11 +98,11 @@ void Service::begin(const TcpConnectionPtr &conn, bool reused) {
     if (reused) {
         boost::any_cast<SessionPtr>(conn->getContext())->cancelTimer(conn->getLoop());
     }
-    auto session =
-        std::make_shared<Session>(conn, [this](const auto &client) { begin(client, true); });
+    auto session = std::make_shared<Session>(
+        conn, [this](const auto &client) { begin(client, true); }, pressure);
     conn->setContext(session);
     conn->setWriteCompleteCallback(
-        [output = session->output](const TcpConnectionPtr &) { output->onDrained(); });
+        [output = session->output](const TcpConnectionPtr &) { output->onProgress(); });
     session->timer = conn->getLoop()->runAfter(
         reused ? 30 : 10, [weak = std::weak_ptr(conn), request = std::weak_ptr(session), reused] {
             if (auto client = weak.lock(); client && client->connected()) {
@@ -138,10 +140,11 @@ void execute(const Configuration &config, flowgate::control::RouteTable &routes,
     if (!lease) {
         return fail(503, "no healthy upstream");
     }
-    flowgate::http::Output sink{[output](std::string_view chunk) { return output->write(chunk); },
-                                [output] { return output->cancelled(); },
-                                {},
-                                keepAlive};
+    flowgate::http::Output sink{
+        [output, deadline](std::string_view chunk) { return output->write(chunk, deadline); },
+        [output] { return output->cancelled(); },
+        {},
+        keepAlive};
 #ifdef FLOWGATE_REDIS
     const auto &app = config.applications[appIndex];
     flowgate::quota::Budget budget(config.redis, app.budget, app.id);
@@ -220,7 +223,7 @@ void Service::onRequest(const TcpConnectionPtr &conn, muduo::net::Buffer *input)
             return reject(conn, 401, "invalid metrics key");
         }
         // 监控查询不占用业务工作线程，队列饱和时仍能取到同一时刻的计数。
-        conn->send(flowgate::gateway::metricsResponse(dispatcher.stats()));
+        conn->send(flowgate::gateway::metricsResponse(dispatcher.stats(), pressure));
         conn->shutdown();
         conn->forceCloseWithDelay(2);
         return;

@@ -5,6 +5,10 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
+BURST_EVENT = b"data: " + b"x" * 16376 + b"\n\n"
+BURST_COUNT = 512
+
+
 class ModelHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -25,6 +29,15 @@ class ModelHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
+            if data.get("burst"):
+                try:
+                    for _ in range(BURST_COUNT):
+                        self.chunk(BURST_EVENT)
+                    self.chunk(b"data: [DONE]\n\n")
+                    self.chunk(b"")
+                except (BrokenPipeError, ConnectionResetError):
+                    self.close_connection = True
+                return
             self.chunk(b"data: hel")
             self.chunk(b"lo\n\n")
             if data.get("truncate"):
