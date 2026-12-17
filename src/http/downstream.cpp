@@ -3,6 +3,7 @@
 #include <muduo/net/EventLoop.h>
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 
 namespace flowgate::http {
@@ -12,8 +13,9 @@ constexpr std::size_t kLowWater = 64 * 1024;
 } // namespace
 
 Downstream::Downstream(const muduo::net::TcpConnectionPtr &connection, Resume resume,
-                       PressureStats &stats, AccessLog &log)
-    : trace(log), resume_(std::move(resume)), stats_(stats), connection_(connection) {}
+                       PressureStats &stats, AccessLog &log, std::function<void()> wakeRelay)
+    : trace(log), resume_(std::move(resume)), stats_(stats), wakeRelay_(std::move(wakeRelay)),
+      connection_(connection) {}
 
 bool Downstream::cancelled() const {
     std::lock_guard lock(mutex_);
@@ -45,14 +47,22 @@ void Downstream::endPause(bool timeout, bool resumed) {
     }
 }
 
-Downstream::Status Downstream::tryWrite(std::string_view payload, bool final) {
+Downstream::Status Downstream::tryWrite(std::string_view head, std::string_view bytes,
+                                        bool chunked) {
     auto conn = connection_.lock();
     std::string decorated;
-    if (payload.starts_with("HTTP/1.1 ")) {
-        decorated = trace.decorate(payload);
-        payload = decorated;
+    if (head.starts_with("HTTP/1.1 ")) {
+        decorated = trace.decorate(head);
+        head = decorated;
     }
-    if (!conn || payload.size() > kHighWater) {
+    char length[2 * sizeof(std::size_t)];
+    std::size_t digits = 0;
+    if (chunked) {
+        digits = std::to_chars(length, length + sizeof(length), bytes.size(), 16).ptr - length;
+    }
+    const bool final = !chunked || bytes.empty();
+    const auto total = head.size() + (chunked ? digits + bytes.size() + 4 : 0);
+    if (!conn || total > kHighWater) {
         return Status::Closed;
     }
     {
@@ -61,7 +71,7 @@ Downstream::Status Downstream::tryWrite(std::string_view payload, bool final) {
             return Status::Closed;
         }
         // 为 HTTP 终止块保留空间。暂停时一字节也不接收，恢复后 curl 会重新投递这一段。
-        if (pending_ + payload.size() > kHighWater - (final ? 0 : 5)) {
+        if (pending_ + total > kHighWater - (final ? 0 : 5)) {
             if (final)
                 return Status::Closed;
             if (!blocked_) {
@@ -73,8 +83,13 @@ Downstream::Status Downstream::tryWrite(std::string_view payload, bool final) {
             return Status::Paused;
         }
         const bool schedule = staging_.empty();
-        staging_.append(payload);
-        pending_ += payload.size();
+        // 一次确定整个块的空间。curl 重放暂停的块时不会重复写出长度或正文。
+        staging_.reserve(staging_.size() + total);
+        staging_.append(head);
+        if (chunked) {
+            staging_.append(length, digits).append("\r\n").append(bytes).append("\r\n");
+        }
+        pending_ += total;
         if (!schedule) {
             return Status::Written;
         }
@@ -107,14 +122,20 @@ void Downstream::onProgress() {
     const auto socketBytes = conn->outputBuffer()->readableBytes();
     bool blocked;
     bool belowLow;
+    bool wake;
     bool empty;
     {
         std::lock_guard lock(mutex_);
+        const auto previous = pending_;
         pending_ = staging_.size() + socketBytes;
         blocked = blocked_ && !closed_;
         belowLow = pending_ <= kLowWater;
+        wake = blocked && previous > kLowWater && belowLow;
         empty = pending_ == 0;
     }
+    // 只在越过低水位时唤醒一次。先释放锁，避免 relay 回调重入时争用。
+    if (wake)
+        wakeRelay_();
     if (blocked && !belowLow) {
         // Muduo 仅在完全排空时通知。停读期间按需复查，跨过低水位即可恢复生产。
         // 快速客户端不产生定时器，已有探针时不会重复注册。

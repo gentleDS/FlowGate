@@ -49,8 +49,9 @@ void stop(int) {
 // 跨线程传递独立的 body 与 Downstream，避免线程池持有解析器或 Muduo 输入缓冲区。
 struct Session {
     Session(const TcpConnectionPtr &conn, Downstream::Resume resume, PressureStats &stats,
-            flowgate::http::AccessLog &log)
-        : output(std::make_shared<Downstream>(conn, std::move(resume), stats, log)) {
+            flowgate::http::AccessLog &log, flowgate::http::Relay &relay)
+        : output(std::make_shared<Downstream>(conn, std::move(resume), stats, log,
+                                              [&relay] { relay.wake(); })) {
         parser.header_limit(16 * 1024);
         parser.body_limit(1024 * 1024);
         parser.eager(true);
@@ -160,7 +161,7 @@ void Service::begin(const TcpConnectionPtr &conn, bool reused) {
         boost::any_cast<SessionPtr>(conn->getContext())->cancelTimer(conn->getLoop());
     }
     auto session = std::make_shared<Session>(
-        conn, [this](const auto &client) { begin(client, true); }, pressure, log);
+        conn, [this](const auto &client) { begin(client, true); }, pressure, log, relay);
     conn->setContext(session);
     conn->setWriteCompleteCallback(
         [output = session->output](const TcpConnectionPtr &) { output->onProgress(); });

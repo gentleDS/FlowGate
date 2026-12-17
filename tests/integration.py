@@ -69,6 +69,23 @@ class GatewayTest(unittest.TestCase):
         # At most one upstream socket per worker is needed for sequential requests.
         self.assertLessEqual(len(ports), 4)
 
+    def test_empty_responses_preserve_next_message(self):
+        with closing(http.HTTPConnection("127.0.0.1", 8080, timeout=3)) as conn:
+            conn.connect()
+            original = conn.sock
+            headers = {"Authorization": "Bearer chat"}
+            for code in (204, 304, 200):
+                conn.request("POST", ROUTE, json.dumps({"empty": True, "status": code}), headers)
+                with conn.getresponse() as response:
+                    self.assertEqual(response.status, code)
+                    self.assertEqual(bool(response.chunked), code == 200)
+                    self.assertEqual(response.read(), b"")
+                    self.assertIs(conn.sock, original)
+            conn.request("POST", ROUTE, "{}", headers)
+            with conn.getresponse() as response:
+                self.assertEqual(json.load(response)["echo"], {})
+                self.assertIs(conn.sock, original)
+
     def test_client_reuse_and_reauthentication(self):
         self.model.release.set()
         with closing(http.HTTPConnection("127.0.0.1", 8080, timeout=3)) as conn:

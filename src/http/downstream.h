@@ -27,13 +27,14 @@ class Downstream : public std::enable_shared_from_this<Downstream> {
   public:
     using Resume = std::function<void(const muduo::net::TcpConnectionPtr &)>;
     Downstream(const muduo::net::TcpConnectionPtr &connection, Resume resume, PressureStats &stats,
-               AccessLog &log);
+               AccessLog &log, std::function<void()> wakeRelay);
     Trace trace;
     using Clock = std::chrono::steady_clock;
     enum class Status { Written, Paused, Closed };
-    Status tryWrite(std::string_view payload, bool final = false);
+    // 首次写入携带响应头，后续仅传块内容。空块表示 chunked 消息结束。
+    Status tryWrite(std::string_view head, std::string_view bytes, bool chunked);
     bool write(std::string_view payload) {
-        return tryWrite(payload, true) == Status::Written;
+        return tryWrite(payload, {}, false) == Status::Written;
     }
     bool canResume() const;
     void endPause(bool timeout, bool resumed);
@@ -51,6 +52,7 @@ class Downstream : public std::enable_shared_from_this<Downstream> {
     std::string sending_;
     Resume resume_;
     PressureStats &stats_;
+    std::function<void()> wakeRelay_;
     bool probeScheduled_ = false; // 仅由 EventLoop 读写
     bool awaitingDrain_ = false;
     std::weak_ptr<muduo::net::TcpConnection> connection_;

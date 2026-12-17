@@ -3,7 +3,6 @@
 #include <curl/curl.h>
 
 #include <algorithm>
-#include <charconv>
 #include <cstdio>
 #include <deque>
 #include <memory>
@@ -62,23 +61,17 @@ struct Exchange {
     bool started = false;
     bool streaming = false;
     bool bodyAllowed = true;
-    std::string frame;
 
     explicit Exchange(Transfer transfer) : request(std::move(transfer)) {}
 
     Downstream::Status send(std::string_view bytes) {
-        frame.clear();
+        std::string head;
         if (!started) {
-            frame = responseHead(easy.get(), request.keepAlive, bodyAllowed);
-            streaming = frame.find("text/event-stream") != std::string::npos;
+            head = responseHead(easy.get(), request.keepAlive, bodyAllowed);
+            streaming = head.find("text/event-stream") != std::string::npos;
         }
-        if (bodyAllowed) {
-            char length[32];
-            auto result = std::to_chars(length, length + sizeof(length), bytes.size(), 16);
-            frame.append(length, result.ptr);
-            frame.append("\r\n").append(bytes).append("\r\n");
-        }
-        const auto status = request.output->tryWrite(frame, bytes.empty());
+        // curl 的回调缓冲只在本次调用中有效。直接交给下游组帧，避免中间正文副本。
+        const auto status = request.output->tryWrite(head, bytes, bodyAllowed);
         if (status == Downstream::Status::Written) {
             started = true;
             last = Clock::now();
@@ -292,6 +285,10 @@ void Relay::submit(Transfer request) {
         std::lock_guard lock(impl_->mutex);
         impl_->pending.push_back(std::move(request));
     }
+    wake();
+}
+void Relay::wake() {
+    // 这是 curl multi 唯一允许从 I/O 线程触发的操作，实际恢复仍由 relay 线程完成。
     curl_multi_wakeup(impl_->multi.get());
 }
 } // namespace flowgate::http

@@ -44,6 +44,7 @@ class Relay {
     Relay(Timeouts timeouts, std::size_t capacity);
     ~Relay();
     void submit(Transfer request);
+    void wake();
 
   private:
     struct Impl;

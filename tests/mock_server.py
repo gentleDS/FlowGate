@@ -28,6 +28,13 @@ class ModelHandler(BaseHTTPRequestHandler):
             return
         with self.server.calls_lock:
             self.server.calls += 1
+        if data.get("empty"):
+            status = data["status"]
+            self.send_response(status)
+            if status == 200:
+                self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if data.get("hold_headers"):
             self.server.release.wait(timeout=3)
             self.close_connection = True
