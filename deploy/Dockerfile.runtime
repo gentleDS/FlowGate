@@ -1,4 +1,5 @@
-FROM flowgate-integration:local AS build
+ARG BUILD_IMAGE=flowgate-integration:local
+FROM ${BUILD_IMAGE} AS build
 WORKDIR /src
 COPY CMakeLists.txt .
 COPY src src

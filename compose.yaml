@@ -1,8 +1,10 @@
 services:
   gateway:
-    image: flowgate:0.16.0
+    image: flowgate:0.19.0
     build:
       context: .
+      args:
+        BUILD_IMAGE: "${FG_BUILD_IMAGE:-flowgate-integration:local}"
       dockerfile: deploy/Dockerfile.runtime
     read_only: true
     cap_drop: [ALL]

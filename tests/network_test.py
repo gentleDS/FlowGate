@@ -1,5 +1,6 @@
 """Run isolated Docker peers. No published ports, remote model calls or host credentials."""
 import json
+import os
 import subprocess
 import sys
 import time
@@ -7,7 +8,7 @@ import uuid
 from contextlib import ExitStack
 from pathlib import Path
 
-IMAGE = "flowgate-integration:local"
+IMAGE = os.environ.get("FG_BUILD_IMAGE", "flowgate-integration:local")
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -45,6 +46,20 @@ def probe(expected):
     wait_for(ready, 18)
 
 
+def configure_tls(gateways, controllers):
+    # Only public certificates cross container boundaries. Private keys are ephemeral.
+    for group, role in [(gateways, "clientAuth"), (controllers, "serverAuth")]:
+        for peer in group:
+            docker("exec", peer, "python3", "tests/tls_fixture.py", address(peer), role)
+    for group, trusted in [(gateways, controllers), (controllers, gateways)]:
+        pem = "".join(docker("exec", c, "cat", "/tmp/rpc.crt") + "\n" for c in trusted)
+        for peer in group:
+            subprocess.run(["docker", "exec", "-i", peer, "sh", "-ec", "cat > /tmp/trust.pem"],
+                           input=pem, text=True, check=True, timeout=10)
+    return dict(FG_RPC_KEY_FILE="/tmp/rpc.key", FG_RPC_CERT_FILE="/tmp/rpc.crt",
+                FG_RPC_CA_FILE="/tmp/trust.pem")
+
+
 def run(stack):
     name = "fg-" + uuid.uuid4().hex
     volume = docker("volume", "create", name)
@@ -72,13 +87,14 @@ def run(stack):
                    "fixture-password", "--save", "", "--appendonly", "no")
     gateways = [peer(), peer()]
     primary, standby, unlisted = peer(), peer(), peer()
+    tls = configure_tls(gateways, [primary, standby, unlisted])
     zk_address = address(zk) + ":2181"
     allowed = ",".join(map(address, gateways))
     for controller, routes in [(primary, "2 1"), (standby, "1 0"), (unlisted, "99 0")]:
         start(controller, 'echo "$ROUTES" > /tmp/routes; echo $$ > /tmp/pid; '
               'exec /out/flow-controller 9100 --routes /tmp/routes > /tmp/log 2>&1',
               ROUTES=routes, FG_CONTROL_BIND=address(controller), FG_GATEWAY_IPS=allowed,
-              FG_ZOOKEEPER=zk_address)
+              FG_ZOOKEEPER=zk_address, **tls)
     peers = ",".join(address(c) + ":9100" for c in (primary, standby))
     for index, gateway in enumerate(gateways):
         for port in (9001, 9002):
@@ -89,7 +105,7 @@ s = ModelServer({port}); s.release.set(); s.serve_forever()'""")
               FG_BATCH_KEY="batch", FG_UPSTREAM_KEY="mock-upstream", FG_BACKUP_KEY="mock-upstream",
               FG_BACKUP="http://127.0.0.1:9002/v1/chat/completions", NO_PROXY="127.0.0.1",
               FG_REDIS_HOST=address(redis), FG_REDIS_PORT="6379",
-              FG_REDIS_PASSWORD="fixture-password", FG_CLUSTER_CONCURRENCY="4", FG_RPM="500")
+              FG_REDIS_PASSWORD="fixture-password", FG_CLUSTER_CONCURRENCY="4", FG_RPM="500", **tls)
     try:
         for gateway in gateways:
             verify(gateway, 9002)
@@ -115,7 +131,7 @@ s = ModelServer({port}); s.release.set(); s.serve_forever()'""")
                'echo "3 0" > /tmp/routes; kill -HUP "$(cat /tmp/pid)"')
         for gateway in gateways:
             verify(gateway, 9001)
-        print("two gateways, independent controllers, allowlist, failover and remote Redis passed")
+        print("two gateways, mTLS, independent controllers, allowlist, failover and remote Redis passed")
     except Exception:
         for container in [*gateways, standby, unlisted]:
             print(docker("exec", container, "tail", "-20", "/tmp/log"), file=sys.stderr)

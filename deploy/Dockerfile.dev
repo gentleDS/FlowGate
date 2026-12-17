@@ -1,7 +1,7 @@
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential cmake ninja-build ca-certificates curl git python3 \
-    libboost-dev libcurl4-openssl-dev libprotobuf-dev protobuf-compiler \
+    libssl-dev openssl libboost-dev libcurl4-openssl-dev libprotobuf-dev protobuf-compiler \
     libhiredis-dev redis-server clang-format \
     && rm -rf /var/lib/apt/lists/*
 

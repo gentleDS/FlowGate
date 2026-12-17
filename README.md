@@ -2,12 +2,12 @@
 
 面向在线对话、Agent 和离线批处理的 C++20 网关。多个应用使用独立密钥共享模型上游，按应用控制并发、排队和请求预算，支持 HTTP/1.1 与 SSE。
 
-**当前版本 v0.18.0** · [应用密钥与调度策略热更新](docs/releases/v0.18/README.md)
+**当前版本 v0.19.0** · [跨主机 RPC 双向 TLS](docs/releases/v0.19/README.md)
 
 | 入口 | 工作内容 |
 |---|---|
 | flowgate | Muduo 接入 → 应用凭据 → 有界队列 → 可选 Redis 配额 → libcurl Multi 异步连接池 → SSE 分块转发 |
-| flow-controller | Krpc 状态上报与版本化路由下发，支持 ZooKeeper 发现、多控制端连接和热更新 |
+| flow-controller | Krpc 状态上报与版本化路由下发，支持双向 TLS、ZooKeeper 发现、多控制端连接和热更新 |
 | flowbench | 真实 HTTP 请求回放，比较在线与批量任务的首事件等待 |
 
 项目在单机多进程和独立容器网络下验证，默认使用可控模拟上游。生产容量与真实模型首字延迟尚未测定。
@@ -31,11 +31,12 @@
 - [v0.16.0 请求追踪、优雅停机和容器部署](docs/releases/v0.16/README.md)
 - [v0.17.0 混合负载与流式 CPU 采样](docs/releases/v0.17/README.md)
 - [v0.18.0 应用密钥与调度策略热更新](docs/releases/v0.18/README.md)
+- [v0.19.0 跨主机 RPC 双向 TLS](docs/releases/v0.19/README.md)
 - [源码复用记录](NOTICE.md)
 
 ## 从源码验证
 
-在仓库根目录使用 Docker Desktop 的 Linux 引擎。测试环境不需要真实模型、密钥或 GPU。
+在仓库根目录使用 Docker Desktop 的 Linux 引擎。v0.19 起需要 OpenSSL 3，已有开发和集成镜像请按顺序重新构建。测试环境不需要真实模型、密钥或 GPU。
 
 ```powershell
 docker build -t flowgate-dev:local -f deploy/Dockerfile.dev .
@@ -49,7 +50,7 @@ docker build -t flowgate-integration:local -f deploy/Dockerfile.integration .
 ./scripts/integration.ps1
 ```
 
-跨容器控制端切换与远程 Redis 验证可运行 `python tests/network_test.py`。详见 [网络配置和使用边界](docs/releases/v0.11/README.md)。
+跨容器控制端切换与远程 Redis 验证可运行 `python tests/network_test.py`。非回环 RPC 必须同时配置 [双向 TLS](docs/releases/v0.19/README.md) 和 [网络端点名单](docs/releases/v0.11/README.md)。
 
 ## 容器运行
 

@@ -9,6 +9,10 @@ Plane::Plane(muduo::net::EventLoop &loop, std::string node, const Dispatcher &di
     : loop_(loop), node_(std::move(node)), dispatcher_(dispatcher), routes_(routes) {}
 
 bool Plane::start(const std::string &hosts, Endpoints peers) {
+    const bool remote = std::any_of(peers.begin(), peers.end(),
+                                    [](const Endpoint &peer) { return peer.ip != "127.0.0.1"; });
+    if (!rpc::loadTls(tls_, remote))
+        return false;
     if (hosts.empty()) {
         reconcile(peers);
         return true;
@@ -31,7 +35,7 @@ void Plane::reconcile(const Endpoints &peers) {
     });
     for (const auto &peer : peers) {
         if (!links_.contains(peer)) {
-            auto link = std::make_shared<Link>(&loop_, peer, node_, dispatcher_, routes_);
+            auto link = std::make_shared<Link>(&loop_, peer, node_, dispatcher_, routes_, tls_);
             links_.emplace(peer, link);
             link->start();
         }

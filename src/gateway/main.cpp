@@ -410,7 +410,8 @@ int main() {
             &loop, muduo::net::InetAddress(config.listenPort, !config.listenAll), "FlowGate");
         flowgate::control::Plane plane(loop, config.node, dispatcher, routes);
         if (!plane.start(setting("FG_ZOOKEEPER"), config.controllers)) {
-            std::cerr << "rebuild with FLOWGATE_ZK enabled\n";
+            std::cerr
+                << "cannot initialize control plane, check RPC TLS files and FLOWGATE_ZK support\n";
             return 2;
         }
         server.setThreadNum(config.ioThreads);

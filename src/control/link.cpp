@@ -7,34 +7,48 @@
 namespace flowgate::control {
 
 Link::Link(muduo::net::EventLoop *loop, const Endpoint &peer, std::string node,
-           const Dispatcher &dispatcher, RouteTable &routes)
-    : loop_(loop), client_(loop, muduo::net::InetAddress(peer.ip, peer.port), "control"),
-      node_(std::move(node)), dispatcher_(dispatcher), routes_(routes) {}
+           const Dispatcher &dispatcher, RouteTable &routes, rpc::TlsContext tls)
+    : loop_(loop), peer_(peer), tls_(std::move(tls)), node_(std::move(node)),
+      dispatcher_(dispatcher), routes_(routes) {}
 
 Link::~Link() {
-    client_.stop();
-    client_.disconnect();
+    if (client_) {
+        client_->stop();
+        client_->disconnect();
+    }
 }
 
 void Link::start() {
-    client_.enableRetry();
+    connect();
+    schedule();
+}
+
+void Link::connect() {
+    client_ = std::make_unique<muduo::net::TcpClient>(
+        loop_, muduo::net::InetAddress(peer_.ip, peer_.port), "control");
     // 注册中心切换端点后，旧连接的定时器和回包只能看到失效的 weak_ptr。
-    client_.setConnectionCallback([weak = weak_from_this()](const auto &conn) {
+    client_->setConnectionCallback([weak = weak_from_this()](const auto &conn) {
         if (auto self = weak.lock()) {
             if (conn->connected()) {
-                self->sync();
+                if (rpc::Transport::open(conn, self->tls_, false))
+                    self->sync();
             } else {
                 self->calls_.disconnect();
+                // TCP 连通但证书错误时，立即重连会让两端反复执行昂贵的握手。
+                self->loop_->runAfter(self->retrySeconds_, [weak] {
+                    if (auto link = weak.lock())
+                        link->connect();
+                });
+                self->retrySeconds_ = std::min(16u, self->retrySeconds_ * 2);
             }
         }
     });
-    client_.setMessageCallback([weak = weak_from_this()](const auto &conn, auto *in, auto) {
+    client_->setMessageCallback([weak = weak_from_this()](const auto &conn, auto *in, auto) {
         if (auto self = weak.lock()) {
             self->receive(conn, in);
         }
     });
-    client_.connect();
-    schedule();
+    client_->connect();
 }
 
 void Link::schedule() {
@@ -47,10 +61,13 @@ void Link::schedule() {
 }
 
 void Link::sync() {
-    auto conn = client_.connection();
+    auto conn = client_->connection();
     if (!conn || !conn->connected()) {
         return;
     }
+    auto *channel = rpc::Transport::get(conn);
+    if (!channel || !channel->ready())
+        return;
     const auto status = dispatcher_.stats();
     rpc::Report report;
     report.set_node(node_);
@@ -67,7 +84,10 @@ void Link::sync() {
             std::cerr << "applied route revision " << routes.revision() << '\n';
         }
     });
-    conn->send(rpc::encode(id, false, report.SerializeAsString()));
+    if (!channel->send(conn, rpc::encode(id, false, report.SerializeAsString()))) {
+        calls_.finish(id, std::nullopt);
+        return;
+    }
     // 老连接超时不能误关新连接。迟到响应在 Pending 内按 ID 丢弃。
     loop_->runAfter(2.5, [owner = weak_from_this(), id, weak = std::weak_ptr(conn)] {
         if (auto self = owner.lock(); self && self->calls_.finish(id, std::nullopt)) {
@@ -79,6 +99,15 @@ void Link::sync() {
 }
 
 void Link::receive(const muduo::net::TcpConnectionPtr &conn, muduo::net::Buffer *input) {
+    auto *channel = rpc::Transport::get(conn);
+    if (!channel)
+        return;
+    const bool ready = channel->ready();
+    input = channel->receive(conn, input);
+    if (!input)
+        return;
+    if (!ready && channel->ready())
+        sync();
     for (;;) {
         rpc::Frame frame;
         auto result = rpc::decode(*input, frame);
@@ -89,7 +118,8 @@ void Link::receive(const muduo::net::TcpConnectionPtr &conn, muduo::net::Buffer 
             conn->forceClose();
             return;
         }
-        calls_.finish(frame.header.request_id(), std::move(frame.payload));
+        if (calls_.finish(frame.header.request_id(), std::move(frame.payload)))
+            retrySeconds_ = 1;
     }
 }
 

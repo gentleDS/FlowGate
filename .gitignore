@@ -9,3 +9,7 @@ __pycache__/
 .vscode/
 .idea/
 /secrets/
+*.pem
+*.key
+*.p12
+*.pfx

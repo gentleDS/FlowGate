@@ -47,7 +47,7 @@ def main():
             model = subprocess.check_output(
                 ["docker", "run", "--rm", "-d", "--network", "container:" + gateway,
                  "--mount", f"type=bind,source={ROOT},target=/src,readonly",
-                 "flowgate-integration:local", "python3", "tests/mock_server.py"], text=True).strip()
+                 os.environ.get("FG_BUILD_IMAGE", "flowgate-integration:local"), "python3", "tests/mock_server.py"], text=True).strip()
             subprocess.run(["docker", "exec", gateway, "/usr/local/bin/curl", "-fsS",
                             "http://127.0.0.1:8080/readyz"], check=True)
             def model_ready():

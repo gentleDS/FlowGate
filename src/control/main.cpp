@@ -1,6 +1,7 @@
 #include "control.pb.h"
 #include "control/registry.h"
 #include "rpc/frame.h"
+#include "rpc/transport.h"
 #include <cstdlib>
 #include <optional>
 
@@ -77,7 +78,8 @@ void handle(const muduo::net::TcpConnectionPtr &conn, muduo::net::Buffer *input,
         std::cout << "node=" << report.node() << " active=" << report.active()
                   << " waiting=" << report.waiting()
                   << " applied_revision=" << report.applied_revision() << std::endl;
-        conn->send(encode(frame.header.request_id(), true, snapshot));
+        if (!Transport::get(conn)->send(conn, encode(frame.header.request_id(), true, snapshot)))
+            return;
     }
 }
 } // namespace
@@ -131,6 +133,11 @@ int main(int argc, char **argv) {
         std::cerr << "invalid FG_CONTROL_BIND or missing FG_GATEWAY_IPS\n";
         return 2;
     }
+    TlsContext tls;
+    if (!loadTls(tls, local.ip != "127.0.0.1")) {
+        std::cerr << "missing or invalid RPC TLS files\n";
+        return 2;
+    }
     muduo::net::EventLoop loop;
     auto snapshot = routes.SerializeAsString();
     if (fromFile) {
@@ -150,7 +157,7 @@ int main(int argc, char **argv) {
     }
     muduo::net::TcpServer server(&loop, muduo::net::InetAddress(local.ip, local.port),
                                  "controller");
-    server.setConnectionCallback([&gateways](const auto &conn) {
+    server.setConnectionCallback([&gateways, &tls](const auto &conn) {
         if (!conn->connected()) {
             return;
         }
@@ -159,11 +166,12 @@ int main(int argc, char **argv) {
             return;
         }
         // forceClose 异步执行。只有通过来源检查的连接才能进入解帧逻辑。
-        conn->setContext(true);
+        Transport::open(conn, tls, true);
     });
     server.setMessageCallback([&snapshot](const auto &conn, auto *input, auto) {
-        if (!conn->getContext().empty()) {
-            handle(conn, input, snapshot);
+        if (auto *channel = Transport::get(conn)) {
+            if (auto *plain = channel->receive(conn, input))
+                handle(conn, plain, snapshot);
         }
     });
     const auto *hosts = std::getenv("FG_ZOOKEEPER");

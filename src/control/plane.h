@@ -21,6 +21,7 @@ class Plane {
     const std::string node_;
     const Dispatcher &dispatcher_;
     RouteTable &routes_;
+    rpc::TlsContext tls_;
     std::map<Endpoint, std::shared_ptr<Link>> links_;
 #ifdef FLOWGATE_ZK
     std::optional<Registry> discovery_;
