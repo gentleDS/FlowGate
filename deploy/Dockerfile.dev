@@ -1,7 +1,7 @@
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential cmake ninja-build ca-certificates curl git python3 \
-    libssl-dev openssl libboost-dev libcurl4-openssl-dev libprotobuf-dev protobuf-compiler \
+    libboost-dev libcurl4-openssl-dev libprotobuf-dev protobuf-compiler \
     libhiredis-dev redis-server clang-format \
     && rm -rf /var/lib/apt/lists/*
 
@@ -13,4 +13,7 @@ RUN git clone --branch "${MUDUO_REF}" --depth 1 https://github.com/chenshuo/mudu
         -DMUDUO_BUILD_EXAMPLES=OFF -DCMAKE_INSTALL_PREFIX=/usr/local \
     && cmake --build /tmp/build -j 4 --target install \
     && rm -rf /tmp/muduo /tmp/build
+# Keep TLS dependencies separate so previous Muduo builds remain reusable.
+RUN apt-get -o Acquire::Retries=3 update && apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+    libssl-dev openssl && rm -rf /var/lib/apt/lists/*
 WORKDIR /src

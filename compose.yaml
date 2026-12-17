@@ -1,6 +1,6 @@
 services:
   gateway:
-    image: flowgate:0.21.0
+    image: flowgate:0.22.0
     build:
       context: .
       args:

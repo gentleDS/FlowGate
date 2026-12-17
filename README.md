@@ -2,7 +2,7 @@
 
 面向在线对话、Agent 和离线批处理的 C++20 网关。多个应用使用独立密钥共享模型上游，按应用控制并发、排队和请求预算，支持 HTTP/1.1 与 SSE。
 
-**当前版本 v0.21.0** · [SSE 背压恢复与下游分块写入](docs/releases/v0.21/README.md)
+**当前版本 v0.22.0** · [网关 CPU 采样与火焰图复现](docs/releases/v0.22/README.md)
 
 | 入口 | 工作内容 |
 |---|---|
@@ -13,6 +13,12 @@
 项目在单机多进程和独立容器网络下验证，默认使用可控模拟上游。生产容量与真实模型首字延迟尚未测定。
 
 - [开发计划和各版本验收标准](docs/PLAN.md)
+- [应用和密钥热更新](docs/releases/v0.18/README.md) · [多模型配置](docs/releases/v0.14/README.md) · [供应商额度重选](docs/releases/v0.20/README.md)
+- [远程 RPC 双向 TLS](docs/releases/v0.19/README.md) · [混合调度实验](docs/releases/v0.17/README.md) · [流式慢读对照](docs/releases/v0.21/README.md)
+
+<details>
+<summary>逐版变更与验收记录</summary>
+
 - [v0.1.0 单机网关、调度器和测试记录](docs/releases/v0.1/README.md)
 - [v0.2.0 Krpc 控制链路与路由快照](docs/releases/v0.2/README.md)
 - [v0.3.0 双网关与 ZooKeeper 集成测试](docs/releases/v0.3/README.md)
@@ -34,7 +40,11 @@
 - [v0.19.0 跨主机 RPC 双向 TLS](docs/releases/v0.19/README.md)
 - [v0.20.0 按供应商可用额度重选模型端点](docs/releases/v0.20/README.md)
 - [v0.21.0 SSE 背压恢复与下游分块写入](docs/releases/v0.21/README.md)
-- [源码复用记录](NOTICE.md)
+- [v0.22.0 网关 CPU 采样与火焰图复现](docs/releases/v0.22/README.md)
+
+</details>
+
+[源码复用记录](NOTICE.md)
 
 ## 从源码验证
 
