@@ -40,7 +40,11 @@ class Budget {
     int reserve(std::chrono::steady_clock::time_point deadline, const Scope *model,
                 const Scope *provider);
     const char *deniedScope() const {
-        return deniedScope_;
+        constexpr const char *names[]{"application", "model", "provider"};
+        return names[deniedLayer_ - 1];
+    }
+    bool providerDenied() const {
+        return deniedLayer_ == 3;
     }
     bool concurrencyDenied() const {
         return concurrencyDenied_;
@@ -55,7 +59,7 @@ class Budget {
     std::vector<Scope> scopes_;
     std::string model_;
     int estimate_ = 0;
-    const char *deniedScope_ = "application";
+    int deniedLayer_ = 1;
     bool concurrencyDenied_ = false;
     std::string ticket_;
     std::string buffer_;

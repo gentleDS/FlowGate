@@ -23,7 +23,7 @@ class ModelHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        if self.headers.get("Authorization") != "Bearer mock-upstream":
+        if self.headers.get("Authorization") != "Bearer " + self.server.bearer:
             self.send_error(403)
             return
         with self.server.calls_lock:
@@ -82,7 +82,8 @@ class ModelHandler(BaseHTTPRequestHandler):
 
 class ModelServer(ThreadingHTTPServer):
     request_queue_size = 64
-    def __init__(self, port=0):
+    def __init__(self, port=0, bearer="mock-upstream"):
+        self.bearer = bearer
         super().__init__(("127.0.0.1", port), ModelHandler)
         self.healthy = threading.Event()
         self.healthy.set()

@@ -107,6 +107,16 @@ int Budget::reserve(std::chrono::steady_clock::time_point deadline, const Scope 
                     const Scope *provider) {
     if (!redis_.port)
         return 200;
+    // 只有上一轮明确的供应商拒绝允许重选。超时或无回包时扣账结果未知。
+    if (scopes_.size() > 1) {
+        if (!ticket_.empty() || !providerDenied() || !model || !provider)
+            return 503;
+        scopes_.resize(1);
+        deniedLayer_ = 1;
+        concurrencyDenied_ = false;
+    }
+    if (!ticket_.empty())
+        return 503;
     if (model && provider) {
         scopes_.push_back(*model);
         scopes_.push_back(*provider);
@@ -127,17 +137,17 @@ int Budget::reserve(std::chrono::steady_clock::time_point deadline, const Scope 
         return 503;
     if (reply->type == REDIS_REPLY_INTEGER) {
         const auto reason = reply->integer;
-        if (!reason || reason < -3 || reason > 3)
+        if (!reason || reason < -3 || reason > 3 ||
+            static_cast<std::size_t>(std::abs(reason)) > scopes_.size())
             return 503;
         concurrencyDenied_ = reason > 0;
-        constexpr const char *names[]{"application", "model", "provider"};
-        deniedScope_ = names[std::abs(reason) - 1];
+        deniedLayer_ = static_cast<int>(std::abs(reason));
         return 429;
     }
     if (reply->type != REDIS_REPLY_STRING)
         return 503;
     ticket_.assign(reply->str, reply->len);
-    return ticket_.empty() ? 429 : 200;
+    return ticket_.empty() ? 503 : 200;
 }
 
 void Budget::parseUsage(std::string_view input) {

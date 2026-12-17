@@ -33,6 +33,7 @@ struct Configuration {
     std::vector<http::Upstream> upstreams;
     std::unordered_map<std::string, Model> models;
     std::vector<quota::Scope> providers;
+    unsigned providerAttempts = 1;
     std::vector<uint32_t> initialRoutes{0};
     std::string node;
     control::Endpoints controllers;

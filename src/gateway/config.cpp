@@ -161,6 +161,9 @@ bool Configuration::load() {
             return false;
         }
     }
+    if (!positiveSetting("FG_PROVIDER_ATTEMPTS", providerAttempts) || providerAttempts > 3 ||
+        (providerAttempts > 1 && models.empty()))
+        return false;
     for (const auto &upstream : upstreams) {
         if (!validEndpoint(upstream.endpoint)) {
             return false;

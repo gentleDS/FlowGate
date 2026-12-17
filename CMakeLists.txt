@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(FlowGate VERSION 0.19.0 LANGUAGES CXX)
+project(FlowGate VERSION 0.20.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -31,7 +31,7 @@ target_include_directories(krpc SYSTEM PUBLIC ${MUDUO_INCLUDE})
 target_link_libraries(krpc PUBLIC OpenSSL::SSL protobuf::libprotobuf ${MUDUO_NET} ${MUDUO_BASE} Threads::Threads Boost::headers)
 add_executable(flow-controller src/control/main.cpp)
 target_link_libraries(flow-controller PRIVATE krpc)
-add_executable(flowgate src/gateway/main.cpp src/gateway/config.cpp src/gateway/metrics.cpp src/control/link.cpp src/control/plane.cpp src/control/maintenance.cpp)
+add_executable(flowgate src/gateway/main.cpp src/gateway/config.cpp src/gateway/admission.cpp src/gateway/metrics.cpp src/control/link.cpp src/control/plane.cpp src/control/maintenance.cpp)
 target_link_libraries(flowgate PRIVATE scheduling relay krpc CURL::libcurl)
 
 option(FLOWGATE_ZK "Use the ZooKeeper controller registry" OFF)
@@ -95,7 +95,9 @@ if(BUILD_TESTING)
                  $<TARGET_FILE:flowgate>)
         add_test(NAME leases COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/leases_test.py
                  $<TARGET_FILE:flowgate>)
-        set_tests_properties(quota leases PROPERTIES TIMEOUT 30 RESOURCE_LOCK gateway_port)
+        add_test(NAME provider_selection COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/provider_test.py
+                 $<TARGET_FILE:flowgate>)
+        set_tests_properties(quota leases provider_selection PROPERTIES TIMEOUT 30 RESOURCE_LOCK gateway_port)
     endif()
     if(FLOWGATE_ZK)
         add_test(NAME discovery COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/control_test.py

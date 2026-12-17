@@ -1,5 +1,6 @@
 #include "control/maintenance.h"
 #include "control/plane.h"
+#include "gateway/admission.h"
 #include "gateway/config.h"
 #include "gateway/metrics.h"
 #include "http/downstream.h"
@@ -197,49 +198,23 @@ void execute(const Configuration &config, flowgate::control::RouteTable &routes,
     if (Clock::now() >= queueDeadline) {
         return fail(504, "queue timeout");
     }
-    uint64_t allowed = UINT64_MAX;
-#ifdef FLOWGATE_REDIS
-    auto budget = std::make_shared<flowgate::quota::Budget>(config.redis, app.budget, app.id);
-    if (!budget->prepare(body))
-        return fail(400, "invalid request or output token limit");
-    const flowgate::quota::Scope *model = nullptr;
-    if (!config.models.empty()) {
-        auto found = config.models.find(budget->model());
-        if (found == config.models.end())
-            return fail(400, "unknown model");
-        model = &found->second.scope;
-        allowed = found->second.endpoints;
+    auto decision = flowgate::gateway::admit(config, routes, app, body, deadline, *output);
+    if (auto *rejected = std::get_if<flowgate::gateway::Rejected>(&decision)) {
+        if (!output->cancelled())
+            fail(rejected->status, rejected->reason.c_str());
+        return;
     }
-#endif
-    auto lease = routes.acquire(Clock::now(), allowed);
-    if (!lease) {
-        return fail(503, "no healthy upstream");
-    }
-    auto route = std::make_shared<flowgate::control::RouteTable::Lease>(std::move(*lease));
+    auto &admitted = std::get<flowgate::gateway::Admitted>(decision);
+    auto route = std::move(admitted.route);
     flowgate::http::Transfer transfer{
         config.upstreams[route->index()], std::move(body), output, keepAlive, deadline, {}, {}};
     std::function<void(bool)> settle;
 #ifdef FLOWGATE_REDIS
-    const auto *provider = model ? &config.providers.at(route->index()) : nullptr;
-    const auto status = budget->reserve(deadline, model, provider);
-    if (status != 200) {
-        if (status == 504) {
-            return fail(504, "request timeout");
-        }
-        if (status == 429) {
-            const std::string message =
-                std::string(budget->deniedScope()) +
-                (budget->concurrencyDenied() ? " concurrency exceeded" : " quota exceeded");
-            return fail(429, message.c_str());
-        }
-        return fail(503, "quota service unavailable");
-    }
+    auto budget = std::move(admitted.budget);
     transfer.observe = [budget](std::string_view bytes, bool streaming) {
         budget->observe(bytes, streaming);
     };
     settle = [budget](bool completed) { budget->settle(completed); };
-#else
-    (void)app;
 #endif
     transfer.done = [route, output, settle = std::move(settle), &dispatcher,
                      permit = std::move(permit)](flowgate::http::Result result) mutable {
