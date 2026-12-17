@@ -243,6 +243,8 @@ bool Configuration::loadApplications(quota::Policy policy) {
             !credentials_.emplace("Bearer " + key, applications.size()).second) {
             return false;
         }
+        app.slot = applications.size();
+        app.limits.id = app.id;
         applications.push_back(std::move(app));
         return true;
     };
@@ -293,6 +295,25 @@ bool Configuration::loadApplications(quota::Policy policy) {
         }
     }
     return input.eof() && !input.bad() && !applications.empty();
+}
+
+bool Configuration::reloadApplications(Dispatcher &dispatcher) {
+    // 文件读取、凭据校验都在发布锁外完成。加载线程只有一个。
+    Configuration candidate;
+    candidate.limits = limits;
+    candidate.redis.port = redis.port;
+    candidate.metrics = metrics;
+    if (!candidate.loadApplications(applications.front().budget))
+        return false;
+
+    const auto updates = candidate.schedulingLimits();
+    std::unique_lock lock(appMutex);
+    auto slots = dispatcher.reconfigure(updates);
+    for (std::size_t i = 0; i < slots.size(); ++i)
+        candidate.applications[i].slot = slots[i];
+    applications.swap(candidate.applications);
+    credentials_.swap(candidate.credentials_);
+    return true;
 }
 
 std::vector<AppLimits> Configuration::schedulingLimits() const {

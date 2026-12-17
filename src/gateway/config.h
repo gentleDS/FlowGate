@@ -6,6 +6,7 @@
 
 #include <boost/beast/http/fields.hpp>
 #include <optional>
+#include <shared_mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -22,9 +23,10 @@ struct Application {
     std::string id;
     quota::Policy budget;
     AppLimits limits;
+    std::size_t slot = 0;
 };
 
-// 在启动线程前完成解析。所有工作线程只读同一份配置。
+// 仅应用表可热更新。其余配置在工作线程启动后保持只读。
 struct Configuration {
     quota::RedisSettings redis;
     std::vector<Application> applications;
@@ -47,6 +49,8 @@ struct Configuration {
     http::Timeouts timeouts;
 
     bool load();
+    bool reloadApplications(Dispatcher &dispatcher);
+    mutable std::shared_mutex appMutex;
     std::vector<AppLimits> schedulingLimits() const;
     std::optional<std::size_t> identify(const boost::beast::http::fields &fields) const;
 

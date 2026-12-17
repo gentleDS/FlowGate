@@ -7,6 +7,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -19,6 +20,7 @@ struct AppLimits {
     Lane lane;
     std::size_t concurrency;
     std::size_t waiting;
+    std::string id{};
 };
 
 struct Limits {
@@ -62,6 +64,8 @@ class Dispatcher {
     Dispatcher &operator=(const Dispatcher &) = delete;
 
     // 不等待空位。只有尚未被工作线程取走的票据才能撤回。
+    // 返回新配置行号到稳定槽位的映射。旧任务仍持有原槽位，不能按文件行号归还。
+    std::vector<std::size_t> reconfigure(const std::vector<AppLimits> &applications);
     Ticket submitAsync(std::size_t application, AsyncJob job);
     // 每个在途请求至多回投一次，优先于新任务，避免满载时结算无法执行。
     void complete(Permit permit, Job job);

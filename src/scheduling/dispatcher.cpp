@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 
 namespace flowgate {
@@ -26,6 +27,51 @@ Dispatcher::Dispatcher(Limits limits, std::vector<AppLimits> applications) : lim
     for (std::size_t i = 0; i < limits.workers; ++i) {
         threads_.emplace_back([this](std::stop_token stop) { work(stop); });
     }
+}
+
+std::vector<std::size_t> Dispatcher::reconfigure(const std::vector<AppLimits> &applications) {
+    std::unordered_map<std::string, std::size_t> rows;
+    for (std::size_t i = 0; i < applications.size(); ++i) {
+        const auto &app = applications[i];
+        if (app.id.empty() || !rows.emplace(app.id, i).second || !app.concurrency ||
+            app.concurrency > limits_.capacity() || !app.waiting ||
+            app.waiting > limits_.waitingPerLane) {
+            throw std::invalid_argument("invalid application update");
+        }
+    }
+    std::vector<std::size_t> slots(applications.size());
+    std::lock_guard lock(mutex_);
+    auto next = apps_;
+    std::vector<std::size_t> free;
+    for (std::size_t i = 0; i < next.size(); ++i) {
+        auto &state = next[i];
+        auto found = rows.find(state.limits.id);
+        if (found == rows.end()) {
+            if (!state.active && !state.waiting)
+                free.push_back(i);
+            continue;
+        }
+        // 缩减上限只约束后续出队，不强制取消已接收的任务。
+        if (state.waiting && state.limits.lane != applications[found->second].lane) {
+            throw std::invalid_argument("cannot move a nonempty queue between lanes");
+        }
+        slots[found->second] = i;
+        state.limits = applications[found->second];
+        rows.erase(found);
+    }
+    for (const auto &[id, row] : rows) {
+        if (free.empty()) {
+            slots[row] = next.size();
+            next.push_back({applications[row]});
+        } else {
+            slots[row] = free.back();
+            next[free.back()] = AppState{applications[row]};
+            free.pop_back();
+        }
+    }
+    apps_.swap(next);
+    changed_.notify_all();
+    return slots;
 }
 
 Dispatcher::~Dispatcher() {

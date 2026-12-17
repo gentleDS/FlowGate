@@ -33,6 +33,12 @@ using flowgate::Dispatcher;
 using flowgate::gateway::Configuration;
 using flowgate::gateway::setting;
 
+static_assert(std::atomic<bool>::is_always_lock_free);
+std::atomic<bool> reloadRequested{false};
+void reload(int) {
+    reloadRequested.store(true);
+}
+
 std::atomic_flag draining = ATOMIC_FLAG_INIT;
 void stop(int) {
     draining.test_and_set();
@@ -178,9 +184,10 @@ void Service::begin(const TcpConnectionPtr &conn, bool reused) {
 }
 
 void execute(const Configuration &config, flowgate::control::RouteTable &routes,
-             const std::shared_ptr<Downstream> &output, std::string body, std::size_t appIndex,
-             Clock::time_point deadline, Clock::time_point queueDeadline, bool keepAlive,
-             Dispatcher &dispatcher, Dispatcher::Permit permit, flowgate::http::Relay &relay) {
+             const std::shared_ptr<Downstream> &output, std::string body,
+             const flowgate::gateway::Application &app, Clock::time_point deadline,
+             Clock::time_point queueDeadline, bool keepAlive, Dispatcher &dispatcher,
+             Dispatcher::Permit permit, flowgate::http::Relay &relay) {
     if (output->cancelled()) {
         return;
     }
@@ -192,7 +199,6 @@ void execute(const Configuration &config, flowgate::control::RouteTable &routes,
     }
     uint64_t allowed = UINT64_MAX;
 #ifdef FLOWGATE_REDIS
-    const auto &app = config.applications[appIndex];
     auto budget = std::make_shared<flowgate::quota::Budget>(config.redis, app.budget, app.id);
     if (!budget->prepare(body))
         return fail(400, "invalid request or output token limit");
@@ -233,7 +239,7 @@ void execute(const Configuration &config, flowgate::control::RouteTable &routes,
     };
     settle = [budget](bool completed) { budget->settle(completed); };
 #else
-    (void)appIndex;
+    (void)app;
 #endif
     transfer.done = [route, output, settle = std::move(settle), &dispatcher,
                      permit = std::move(permit)](flowgate::http::Result result) mutable {
@@ -319,6 +325,8 @@ void Service::onRequest(const TcpConnectionPtr &conn, muduo::net::Buffer *input)
     session->output->trace.begin();
     if (draining.test())
         return reject(conn, 503, "gateway draining");
+    // 身份解析与调度入队使用同一代应用表。工作线程只捕获该请求的应用策略。
+    std::shared_lock admission(config.appMutex);
     auto appIndex = config.identify(request);
     if (!appIndex) {
         return reject(conn, 401, "invalid application key");
@@ -329,16 +337,18 @@ void Service::onRequest(const TcpConnectionPtr &conn, muduo::net::Buffer *input)
     const auto delay = std::min(config.queueTimeoutMs, config.requestTimeoutMs);
     const auto queueDeadline = now + std::chrono::milliseconds(delay);
     const bool keepAlive = request.version() == 11 && request.keep_alive();
+    const auto &app = config.applications[*appIndex];
     session->ticket = dispatcher.submitAsync(
-        *appIndex, [output = session->output, body = std::move(request.body()), this, keepAlive,
-                    deadline, queueDeadline, index = *appIndex](Dispatcher::Permit permit) mutable {
+        app.slot, [output = session->output, body = std::move(request.body()), this, keepAlive,
+                   deadline, queueDeadline, app](Dispatcher::Permit permit) mutable {
             try {
-                execute(config, routes, output, std::move(body), index, deadline, queueDeadline,
+                execute(config, routes, output, std::move(body), app, deadline, queueDeadline,
                         keepAlive, dispatcher, std::move(permit), relay);
             } catch (const std::exception &) {
                 output->finish(false);
             }
         });
+    admission.unlock();
     if (session->ticket == Dispatcher::rejected) {
         return reject(conn, 429, "queue full");
     }
@@ -376,6 +386,23 @@ int main() {
         flowgate::Dispatcher dispatcher(config.limits, config.schedulingLimits());
         flowgate::http::AccessLog log(setting("FG_ACCESS_LOG") == "1");
         Service service{config, dispatcher, routes, relay, log};
+        std::signal(SIGHUP, reload);
+        std::jthread reloader([&](std::stop_token stopToken) {
+            while (!stopToken.stop_requested()) {
+                if (!draining.test() && reloadRequested.exchange(false)) {
+                    bool applied = false;
+                    try {
+                        applied = config.reloadApplications(dispatcher);
+                    } catch (const std::exception &) {
+                        // 常见原因是待执行队列非空时尝试迁移优先级。
+                    }
+                    std::cerr << (applied ? "application update applied"
+                                          : "application update rejected")
+                              << std::endl;
+                }
+                std::this_thread::sleep_for(100ms);
+            }
+        });
         std::signal(SIGTERM, stop);
         std::signal(SIGINT, stop);
         loop.runEvery(0.1, [&] { service.shutdownTick(loop); });
