@@ -1,0 +1,798 @@
+<?xml version="1.0" standalone="no"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg version="1.1" width="1200" height="310" onload="init(evt)" viewBox="0 0 1200 310" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+<!-- Flame graph stack visualization. See https://github.com/brendangregg/FlameGraph for latest version, and http://www.brendangregg.com/flamegraphs.html for examples. -->
+<!-- NOTES:  -->
+<defs >
+	<linearGradient id="background" y1="0" y2="1" x1="0" x2="0" >
+		<stop stop-color="#eeeeee" offset="5%" />
+		<stop stop-color="#eeeeb0" offset="95%" />
+	</linearGradient>
+</defs>
+<style type="text/css">
+	.func_g:hover { stroke:black; stroke-width:0.5; cursor:pointer; }
+</style>
+<script type="text/ecmascript">
+<![CDATA[
+	var details, searchbtn, matchedtxt, svg;
+	function init(evt) {
+		details = document.getElementById("details").firstChild;
+		searchbtn = document.getElementById("search");
+		matchedtxt = document.getElementById("matched");
+		svg = document.getElementsByTagName("svg")[0];
+		searching = 0;
+	}
+
+	// mouse-over for info
+	function s(node) {		// show
+		info = g_to_text(node);
+		details.nodeValue = "Function: " + info;
+	}
+	function c() {			// clear
+		details.nodeValue = ' ';
+	}
+
+	// ctrl-F for search
+	window.addEventListener("keydown",function (e) {
+		if (e.keyCode === 114 || (e.ctrlKey && e.keyCode === 70)) {
+			e.preventDefault();
+			search_prompt();
+		}
+	})
+
+	// functions
+	function find_child(parent, name, attr) {
+		var children = parent.childNodes;
+		for (var i=0; i<children.length;i++) {
+			if (children[i].tagName == name)
+				return (attr != undefined) ? children[i].attributes[attr].value : children[i];
+		}
+		return;
+	}
+	function orig_save(e, attr, val) {
+		if (e.attributes["_orig_"+attr] != undefined) return;
+		if (e.attributes[attr] == undefined) return;
+		if (val == undefined) val = e.attributes[attr].value;
+		e.setAttribute("_orig_"+attr, val);
+	}
+	function orig_load(e, attr) {
+		if (e.attributes["_orig_"+attr] == undefined) return;
+		e.attributes[attr].value = e.attributes["_orig_"+attr].value;
+		e.removeAttribute("_orig_"+attr);
+	}
+	function g_to_text(e) {
+		var text = find_child(e, "title").firstChild.nodeValue;
+		return (text)
+	}
+	function g_to_func(e) {
+		var func = g_to_text(e);
+		// if there's any manipulation we want to do to the function
+		// name before it's searched, do it here before returning.
+		return (func);
+	}
+	function update_text(e) {
+		var r = find_child(e, "rect");
+		var t = find_child(e, "text");
+		var w = parseFloat(r.attributes["width"].value) -3;
+		var txt = find_child(e, "title").textContent.replace(/\([^(]*\)$/,"");
+		t.attributes["x"].value = parseFloat(r.attributes["x"].value) +3;
+
+		// Smaller than this size won't fit anything
+		if (w < 2*12*0.59) {
+			t.textContent = "";
+			return;
+		}
+
+		t.textContent = txt;
+		// Fit in full text width
+		if (/^ *$/.test(txt) || t.getSubStringLength(0, txt.length) < w)
+			return;
+
+		for (var x=txt.length-2; x>0; x--) {
+			if (t.getSubStringLength(0, x+2) <= w) {
+				t.textContent = txt.substring(0,x) + "..";
+				return;
+			}
+		}
+		t.textContent = "";
+	}
+
+	// zoom
+	function zoom_reset(e) {
+		if (e.attributes != undefined) {
+			orig_load(e, "x");
+			orig_load(e, "width");
+		}
+		if (e.childNodes == undefined) return;
+		for(var i=0, c=e.childNodes; i<c.length; i++) {
+			zoom_reset(c[i]);
+		}
+	}
+	function zoom_child(e, x, ratio) {
+		if (e.attributes != undefined) {
+			if (e.attributes["x"] != undefined) {
+				orig_save(e, "x");
+				e.attributes["x"].value = (parseFloat(e.attributes["x"].value) - x - 10) * ratio + 10;
+				if(e.tagName == "text") e.attributes["x"].value = find_child(e.parentNode, "rect", "x") + 3;
+			}
+			if (e.attributes["width"] != undefined) {
+				orig_save(e, "width");
+				e.attributes["width"].value = parseFloat(e.attributes["width"].value) * ratio;
+			}
+		}
+
+		if (e.childNodes == undefined) return;
+		for(var i=0, c=e.childNodes; i<c.length; i++) {
+			zoom_child(c[i], x-10, ratio);
+		}
+	}
+	function zoom_parent(e) {
+		if (e.attributes) {
+			if (e.attributes["x"] != undefined) {
+				orig_save(e, "x");
+				e.attributes["x"].value = 10;
+			}
+			if (e.attributes["width"] != undefined) {
+				orig_save(e, "width");
+				e.attributes["width"].value = parseInt(svg.width.baseVal.value) - (10*2);
+			}
+		}
+		if (e.childNodes == undefined) return;
+		for(var i=0, c=e.childNodes; i<c.length; i++) {
+			zoom_parent(c[i]);
+		}
+	}
+	function zoom(node) {
+		var attr = find_child(node, "rect").attributes;
+		var width = parseFloat(attr["width"].value);
+		var xmin = parseFloat(attr["x"].value);
+		var xmax = parseFloat(xmin + width);
+		var ymin = parseFloat(attr["y"].value);
+		var ratio = (svg.width.baseVal.value - 2*10) / width;
+
+		// XXX: Workaround for JavaScript float issues (fix me)
+		var fudge = 0.0001;
+
+		var unzoombtn = document.getElementById("unzoom");
+		unzoombtn.style["opacity"] = "1.0";
+
+		var el = document.getElementsByTagName("g");
+		for(var i=0;i<el.length;i++){
+			var e = el[i];
+			var a = find_child(e, "rect").attributes;
+			var ex = parseFloat(a["x"].value);
+			var ew = parseFloat(a["width"].value);
+			// Is it an ancestor
+			if (0 == 0) {
+				var upstack = parseFloat(a["y"].value) > ymin;
+			} else {
+				var upstack = parseFloat(a["y"].value) < ymin;
+			}
+			if (upstack) {
+				// Direct ancestor
+				if (ex <= xmin && (ex+ew+fudge) >= xmax) {
+					e.style["opacity"] = "0.5";
+					zoom_parent(e);
+					e.onclick = function(e){unzoom(); zoom(this);};
+					update_text(e);
+				}
+				// not in current path
+				else
+					e.style["display"] = "none";
+			}
+			// Children maybe
+			else {
+				// no common path
+				if (ex < xmin || ex + fudge >= xmax) {
+					e.style["display"] = "none";
+				}
+				else {
+					zoom_child(e, xmin, ratio);
+					e.onclick = function(e){zoom(this);};
+					update_text(e);
+				}
+			}
+		}
+	}
+	function unzoom() {
+		var unzoombtn = document.getElementById("unzoom");
+		unzoombtn.style["opacity"] = "0.0";
+
+		var el = document.getElementsByTagName("g");
+		for(i=0;i<el.length;i++) {
+			el[i].style["display"] = "block";
+			el[i].style["opacity"] = "1";
+			zoom_reset(el[i]);
+			update_text(el[i]);
+		}
+	}
+
+	// search
+	function reset_search() {
+		var el = document.getElementsByTagName("rect");
+		for (var i=0; i < el.length; i++) {
+			orig_load(el[i], "fill")
+		}
+	}
+	function search_prompt() {
+		if (!searching) {
+			var term = prompt("Enter a search term (regexp " +
+			    "allowed, eg: ^ext4_)", "");
+			if (term != null) {
+				search(term)
+			}
+		} else {
+			reset_search();
+			searching = 0;
+			searchbtn.style["opacity"] = "0.1";
+			searchbtn.firstChild.nodeValue = "Search"
+			matchedtxt.style["opacity"] = "0.0";
+			matchedtxt.firstChild.nodeValue = ""
+		}
+	}
+	function search(term) {
+		var re = new RegExp(term);
+		var el = document.getElementsByTagName("g");
+		var matches = new Object();
+		var maxwidth = 0;
+		for (var i = 0; i < el.length; i++) {
+			var e = el[i];
+			if (e.attributes["class"].value != "func_g")
+				continue;
+			var func = g_to_func(e);
+			var rect = find_child(e, "rect");
+			if (rect == null) {
+				// the rect might be wrapped in an anchor
+				// if nameattr href is being used
+				if (rect = find_child(e, "a")) {
+				    rect = find_child(r, "rect");
+				}
+			}
+			if (func == null || rect == null)
+				continue;
+
+			// Save max width. Only works as we have a root frame
+			var w = parseFloat(rect.attributes["width"].value);
+			if (w > maxwidth)
+				maxwidth = w;
+
+			if (func.match(re)) {
+				// highlight
+				var x = parseFloat(rect.attributes["x"].value);
+				orig_save(rect, "fill");
+				rect.attributes["fill"].value =
+				    "rgb(230,0,230)";
+
+				// remember matches
+				if (matches[x] == undefined) {
+					matches[x] = w;
+				} else {
+					if (w > matches[x]) {
+						// overwrite with parent
+						matches[x] = w;
+					}
+				}
+				searching = 1;
+			}
+		}
+		if (!searching)
+			return;
+
+		searchbtn.style["opacity"] = "1.0";
+		searchbtn.firstChild.nodeValue = "Reset Search"
+
+		// calculate percent matched, excluding vertical overlap
+		var count = 0;
+		var lastx = -1;
+		var lastw = 0;
+		var keys = Array();
+		for (k in matches) {
+			if (matches.hasOwnProperty(k))
+				keys.push(k);
+		}
+		// sort the matched frames by their x location
+		// ascending, then width descending
+		keys.sort(function(a, b){
+			return a - b;
+		});
+		// Step through frames saving only the biggest bottom-up frames
+		// thanks to the sort order. This relies on the tree property
+		// where children are always smaller than their parents.
+		var fudge = 0.0001;	// JavaScript floating point
+		for (var k in keys) {
+			var x = parseFloat(keys[k]);
+			var w = matches[keys[k]];
+			if (x >= lastx + lastw - fudge) {
+				count += w;
+				lastx = x;
+				lastw = w;
+			}
+		}
+		// display matched percent
+		matchedtxt.style["opacity"] = "1.0";
+		pct = 100 * count / maxwidth;
+		if (pct == 100)
+			pct = "100"
+		else
+			pct = pct.toFixed(1)
+		matchedtxt.firstChild.nodeValue = "Matched: " + pct + "%";
+	}
+	function searchover(e) {
+		searchbtn.style["opacity"] = "1.0";
+	}
+	function searchout(e) {
+		if (searching) {
+			searchbtn.style["opacity"] = "1.0";
+		} else {
+			searchbtn.style["opacity"] = "0.1";
+		}
+	}
+]]>
+</script>
+<rect x="0.0" y="0" width="1200.0" height="310.0" fill="url(#background)"  />
+<text text-anchor="middle" x="600.00" y="24" font-size="17" font-family="Verdana" fill="rgb(0,0,0)"  >FlowGate CPU samples (gperftools)</text>
+<text text-anchor="" x="10.00" y="293" font-size="12" font-family="Verdana" fill="rgb(0,0,0)" id="details" > </text>
+<text text-anchor="" x="10.00" y="24" font-size="12" font-family="Verdana" fill="rgb(0,0,0)" id="unzoom" onclick="unzoom()" style="opacity:0.0;cursor:pointer" >Reset Zoom</text>
+<text text-anchor="" x="1090.00" y="24" font-size="12" font-family="Verdana" fill="rgb(0,0,0)" id="search" onmouseover="searchover()" onmouseout="searchout()" onclick="search_prompt()" style="opacity:0.1;cursor:pointer" >Search</text>
+<text text-anchor="" x="1090.00" y="293" font-size="12" font-family="Verdana" fill="rgb(0,0,0)" id="matched" > </text>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>muduo::net::EventLoop::handleRead()&lt;00000000000477f0&gt; (9 samples, 3.61%)</title><rect x="10.0" y="117" width="42.7" height="15.0" fill="rgb(220,190,52)" rx="2" ry="2" />
+<text text-anchor="" x="13.00" y="127.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  >mudu..</text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>curl_getdate@@CURL_OPENSSL_4&lt;0000000000052ad0&gt; (7 samples, 2.81%)</title><rect x="829.8" y="117" width="33.2" height="15.0" fill="rgb(243,52,53)" rx="2" ry="2" />
+<text text-anchor="" x="832.84" y="127.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  >cu..</text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>__libc_start_main@GLIBC_2.2.5 (2 samples, 0.80%)</title><rect x="1180.5" y="229" width="9.5" height="15.0" fill="rgb(206,198,43)" rx="2" ry="2" />
+<text text-anchor="" x="1183.52" y="239.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>CURL_OPENSSL_4&lt;0000000000000000&gt; (4 samples, 1.61%)</title><rect x="602.4" y="133" width="18.9" height="15.0" fill="rgb(216,28,1)" rx="2" ry="2" />
+<text text-anchor="" x="605.37" y="143.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>pthread_mutex_lock@@GLIBC_2.2.5 (1 samples, 0.40%)</title><rect x="1171.0" y="149" width="4.8" height="15.0" fill="rgb(225,147,45)" rx="2" ry="2" />
+<text text-anchor="" x="1174.04" y="159.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>pthread_mutex_trylock@GLIBC_2.2.5 (3 samples, 1.20%)</title><rect x="1014.7" y="53" width="14.2" height="15.0" fill="rgb(238,11,29)" rx="2" ry="2" />
+<text text-anchor="" x="1017.66" y="63.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>pthread_mutex_trylock@GLIBC_2.2.5 (1 samples, 0.40%)</title><rect x="521.8" y="85" width="4.7" height="15.0" fill="rgb(237,153,28)" rx="2" ry="2" />
+<text text-anchor="" x="524.81" y="95.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>curl_slist_free_all@@CURL_OPENSSL_4&lt;000000000005e200&gt; (1 samples, 0.40%)</title><rect x="1052.6" y="149" width="4.7" height="15.0" fill="rgb(229,113,37)" rx="2" ry="2" />
+<text text-anchor="" x="1055.57" y="159.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>malloc@@GLIBC_2.2.5 (1 samples, 0.40%)</title><rect x="540.8" y="69" width="4.7" height="15.0" fill="rgb(241,57,6)" rx="2" ry="2" />
+<text text-anchor="" x="543.76" y="79.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>operator new(unsigned long)@@GLIBCXX_3.4&lt;00000000000a9570&gt; (1 samples, 0.40%)</title><rect x="1166.3" y="149" width="4.7" height="15.0" fill="rgb(231,188,26)" rx="2" ry="2" />
+<text text-anchor="" x="1169.31" y="159.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>_init&lt;000000000000c000&gt; (1 samples, 0.40%)</title><rect x="66.9" y="133" width="4.7" height="15.0" fill="rgb(233,105,8)" rx="2" ry="2" />
+<text text-anchor="" x="69.87" y="143.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>__nss_database_lookup@GLIBC_2.2.5&lt;0000000000151760&gt; (4 samples, 1.61%)</title><rect x="886.7" y="69" width="19.0" height="15.0" fill="rgb(243,102,37)" rx="2" ry="2" />
+<text text-anchor="" x="889.71" y="79.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>muduo::net::TcpConnection::sendInLoop(void const*, unsigned long)&lt;0000000000050b80&gt; (80 samples, 32.13%)</title><rect x="175.9" y="117" width="379.1" height="15.0" fill="rgb(225,44,35)" rx="2" ry="2" />
+<text text-anchor="" x="178.86" y="127.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  >muduo::net::TcpConnection::sendInLoop(void const*, ..</text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>__recv@@GLIBC_PRIVATE&lt;000000000010a030&gt; (43 samples, 17.27%)</title><rect x="626.1" y="101" width="203.7" height="15.0" fill="rgb(208,193,19)" rx="2" ry="2" />
+<text text-anchor="" x="629.06" y="111.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  >__recv@@GLIBC_PRIVATE&lt;0000..</text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>0x00007fff8bb9bc3e (1 samples, 0.40%)</title><rect x="863.0" y="85" width="4.8" height="15.0" fill="rgb(219,229,42)" rx="2" ry="2" />
+<text text-anchor="" x="866.01" y="95.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>muduo::net::EventLoop::loop()&lt;00000000000485c0&gt; (2 samples, 0.80%)</title><rect x="1180.5" y="181" width="9.5" height="15.0" fill="rgb(232,87,4)" rx="2" ry="2" />
+<text text-anchor="" x="1183.52" y="191.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>curl_msnprintf@@CURL_OPENSSL_4&lt;0000000000047cb0&gt; (1 samples, 0.40%)</title><rect x="588.2" y="101" width="4.7" height="15.0" fill="rgb(210,13,13)" rx="2" ry="2" />
+<text text-anchor="" x="591.15" y="111.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>CURL_OPENSSL_4&lt;0000000000000000&gt; (2 samples, 0.80%)</title><rect x="872.5" y="117" width="9.5" height="15.0" fill="rgb(250,76,43)" rx="2" ry="2" />
+<text text-anchor="" x="875.49" y="127.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>curl_multi_timeout@@CURL_OPENSSL_4&lt;000000000004be10&gt; (22 samples, 8.84%)</title><rect x="1062.0" y="165" width="104.3" height="15.0" fill="rgb(235,61,53)" rx="2" ry="2" />
+<text text-anchor="" x="1065.05" y="175.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  >curl_multi_t..</text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>malloc@@GLIBC_2.2.5 (1 samples, 0.40%)</title><rect x="526.5" y="85" width="4.8" height="15.0" fill="rgb(237,146,6)" rx="2" ry="2" />
+<text text-anchor="" x="529.55" y="95.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>curl_multi_add_handle@@CURL_OPENSSL_4&lt;000000000004c850&gt; (1 samples, 0.40%)</title><rect x="588.2" y="149" width="4.7" height="15.0" fill="rgb(212,18,41)" rx="2" ry="2" />
+<text text-anchor="" x="591.15" y="159.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>curl_getdate@@CURL_OPENSSL_4&lt;0000000000052ad0&gt; (1 samples, 0.40%)</title><rect x="583.4" y="149" width="4.8" height="15.0" fill="rgb(207,213,27)" rx="2" ry="2" />
+<text text-anchor="" x="586.41" y="159.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>flowgate::http::Downstream::tryWrite(std::basic_string_view&lt;char, std::char_traits&lt;char&gt; &gt;, bool)&lt;0000000000040e00&gt; (29 samples, 11.65%)</title><rect x="905.7" y="69" width="137.4" height="15.0" fill="rgb(235,158,19)" rx="2" ry="2" />
+<text text-anchor="" x="908.66" y="79.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  >flowgate::http::D..</text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>curl_url_strerror@@CURL_OPENSSL_4&lt;0000000000065170&gt; (1 samples, 0.40%)</title><rect x="1057.3" y="165" width="4.7" height="15.0" fill="rgb(240,17,32)" rx="2" ry="2" />
+<text text-anchor="" x="1060.31" y="175.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>curl_url_strerror@@CURL_OPENSSL_4&lt;0000000000065170&gt; (2 samples, 0.80%)</title><rect x="1043.1" y="117" width="9.5" height="15.0" fill="rgb(248,54,46)" rx="2" ry="2" />
+<text text-anchor="" x="1046.09" y="127.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>__libc_alloca_cutoff@@GLIBC_PRIVATE&lt;00000000000853f0&gt; (1 samples, 0.40%)</title><rect x="517.1" y="85" width="4.7" height="15.0" fill="rgb(253,13,0)" rx="2" ry="2" />
+<text text-anchor="" x="520.07" y="95.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>muduo::net::Channel::handleEventWithGuard(muduo::Timestamp)&lt;0000000000058360&gt; (11 samples, 4.42%)</title><rect x="10.0" y="133" width="52.1" height="15.0" fill="rgb(206,217,17)" rx="2" ry="2" />
+<text text-anchor="" x="13.00" y="143.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  >muduo..</text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>operator new(unsigned long)@@GLIBCXX_3.4&lt;00000000000a9570&gt; (3 samples, 1.20%)</title><rect x="536.0" y="85" width="14.2" height="15.0" fill="rgb(232,27,23)" rx="2" ry="2" />
+<text text-anchor="" x="539.02" y="95.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>muduo::net::Channel::handleEvent(muduo::Timestamp)&lt;0000000000058670&gt; (11 samples, 4.42%)</title><rect x="10.0" y="149" width="52.1" height="15.0" fill="rgb(246,183,11)" rx="2" ry="2" />
+<text text-anchor="" x="13.00" y="159.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  >muduo..</text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>__libc_init_first@@GLIBC_2.2.5&lt;00000000000271c0&gt; (2 samples, 0.80%)</title><rect x="1180.5" y="213" width="9.5" height="15.0" fill="rgb(218,192,34)" rx="2" ry="2" />
+<text text-anchor="" x="1183.52" y="223.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>strtoimax@@GLIBC_2.2.5&lt;0000000000048c10&gt; (1 samples, 0.40%)</title><rect x="1047.8" y="101" width="4.8" height="15.0" fill="rgb(230,80,31)" rx="2" ry="2" />
+<text text-anchor="" x="1050.83" y="111.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>curl_slist_free_all@@CURL_OPENSSL_4&lt;000000000005e200&gt; (1 samples, 0.40%)</title><rect x="1052.6" y="165" width="4.7" height="15.0" fill="rgb(208,15,33)" rx="2" ry="2" />
+<text text-anchor="" x="1055.57" y="175.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>flowgate::http::(anonymous namespace)::Exchange::receive(char*, unsigned long, unsigned long, void*)&lt;000000000003d860&gt; (34 samples, 13.65%)</title><rect x="882.0" y="101" width="161.1" height="15.0" fill="rgb(237,114,15)" rx="2" ry="2" />
+<text text-anchor="" x="884.97" y="111.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  >flowgate::http::(ano..</text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>all (249 samples, 100%)</title><rect x="10.0" y="261" width="1180.0" height="15.0" fill="rgb(209,211,26)" rx="2" ry="2" />
+<text text-anchor="" x="13.00" y="271.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>muduo::net::Channel::handleEventWithGuard(muduo::Timestamp)&lt;0000000000058360&gt; (2 samples, 0.80%)</title><rect x="1180.5" y="149" width="9.5" height="15.0" fill="rgb(228,33,43)" rx="2" ry="2" />
+<text text-anchor="" x="1183.52" y="159.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>curl_msnprintf@@CURL_OPENSSL_4&lt;0000000000047cb0&gt; (1 samples, 0.40%)</title><rect x="588.2" y="133" width="4.7" height="15.0" fill="rgb(214,132,26)" rx="2" ry="2" />
+<text text-anchor="" x="591.15" y="143.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>pthread_condattr_setpshared@GLIBC_2.2.5 (247 samples, 99.20%)</title><rect x="10.0" y="229" width="1170.5" height="15.0" fill="rgb(225,63,28)" rx="2" ry="2" />
+<text text-anchor="" x="13.00" y="239.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  >pthread_condattr_setpshared@GLIBC_2.2.5</text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>__poll@@GLIBC_2.2.5&lt;00000000000fb940&gt; (7 samples, 2.81%)</title><rect x="829.8" y="101" width="33.2" height="15.0" fill="rgb(212,52,46)" rx="2" ry="2" />
+<text text-anchor="" x="832.84" y="111.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  >__..</text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>std::_Function_handler&lt;void (std::shared_ptr&lt;flowgate::Dispatcher::Slot&gt;), (anonymous namespace)::Service::onRequest(std::shared_ptr&lt;muduo::net::TcpConnection&gt; const&amp;, muduo::net::Buffer*)::{lambda(std::shared_ptr&lt;flowgate::Dispatcher::Slot&gt;)#1}&gt;::_M_invoke(std::_Any_data const&amp;, std::shared_ptr&lt;flowgate::Dispatcher::Slot&gt;&amp;&amp;)&lt;0000000000014c30&gt; (1 samples, 0.40%)</title><rect x="559.7" y="165" width="4.8" height="15.0" fill="rgb(206,99,6)" rx="2" ry="2" />
+<text text-anchor="" x="562.72" y="175.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>__errno_location@@GLIBC_2.2.5&lt;0000000000027660&gt; (1 samples, 0.40%)</title><rect x="1043.1" y="101" width="4.7" height="15.0" fill="rgb(237,125,4)" rx="2" ry="2" />
+<text text-anchor="" x="1046.09" y="111.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>flowgate::http::(anonymous namespace)::Exchange::send(std::basic_string_view&lt;char, std::char_traits&lt;char&gt; &gt;)&lt;000000000003aec0&gt; (33 samples, 13.25%)</title><rect x="886.7" y="85" width="156.4" height="15.0" fill="rgb(221,122,51)" rx="2" ry="2" />
+<text text-anchor="" x="889.71" y="95.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  >flowgate::http::(ano..</text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>epoll_wait@@GLIBC_2.3.2&lt;0000000000108600&gt; (17 samples, 6.83%)</title><rect x="71.6" y="133" width="80.6" height="15.0" fill="rgb(246,36,49)" rx="2" ry="2" />
+<text text-anchor="" x="74.61" y="143.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  >epoll_wai..</text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>std::_Function_handler&lt;void (std::shared_ptr&lt;muduo::net::TcpConnection&gt; const&amp;), (anonymous namespace)::Service::begin(std::shared_ptr&lt;muduo::net::TcpConnection&gt; const&amp;, bool)::{lambda(std::shared_ptr&lt;muduo::net::TcpConnection&gt; const&amp;)#2}&gt;::_M_manager(std::_Any_data&amp;, std::_Any_data const&amp;, std::_Manager_operation)&lt;0000000000012d60&gt; (4 samples, 1.61%)</title><rect x="531.3" y="101" width="18.9" height="15.0" fill="rgb(249,91,31)" rx="2" ry="2" />
+<text text-anchor="" x="534.29" y="111.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>_start&lt;0000000000011f60&gt; (2 samples, 0.80%)</title><rect x="1180.5" y="245" width="9.5" height="15.0" fill="rgb(237,227,8)" rx="2" ry="2" />
+<text text-anchor="" x="1183.52" y="255.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>curl_multi_assign@@CURL_OPENSSL_4&lt;000000000004d750&gt; (99 samples, 39.76%)</title><rect x="583.4" y="165" width="469.2" height="15.0" fill="rgb(231,102,27)" rx="2" ry="2" />
+<text text-anchor="" x="586.41" y="175.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  >curl_multi_assign@@CURL_OPENSSL_4&lt;000000000004d750&gt;</text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>clock_gettime@GLIBC_2.2.5 (1 samples, 0.40%)</title><rect x="1057.3" y="149" width="4.7" height="15.0" fill="rgb(232,119,14)" rx="2" ry="2" />
+<text text-anchor="" x="1060.31" y="159.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>__nss_database_lookup@GLIBC_2.2.5&lt;0000000000151760&gt; (1 samples, 0.40%)</title><rect x="180.6" y="101" width="4.7" height="15.0" fill="rgb(253,117,31)" rx="2" ry="2" />
+<text text-anchor="" x="183.60" y="111.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>__nss_database_lookup@GLIBC_2.2.5&lt;0000000000151760&gt; (3 samples, 1.20%)</title><rect x="1028.9" y="37" width="14.2" height="15.0" fill="rgb(224,1,0)" rx="2" ry="2" />
+<text text-anchor="" x="1031.88" y="47.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>operator new(unsigned long)@@GLIBCXX_3.4&lt;00000000000a9570&gt; (1 samples, 0.40%)</title><rect x="526.5" y="101" width="4.8" height="15.0" fill="rgb(205,97,24)" rx="2" ry="2" />
+<text text-anchor="" x="529.55" y="111.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>muduo::net::EventLoopThreadPool::getNextLoop()&lt;0000000000059f30&gt; (1 samples, 0.40%)</title><rect x="1185.3" y="101" width="4.7" height="15.0" fill="rgb(217,19,49)" rx="2" ry="2" />
+<text text-anchor="" x="1188.26" y="111.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>curl_getdate@@CURL_OPENSSL_4&lt;0000000000052ad0&gt; (52 samples, 20.88%)</title><rect x="621.3" y="133" width="246.5" height="15.0" fill="rgb(223,52,27)" rx="2" ry="2" />
+<text text-anchor="" x="624.33" y="143.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  >curl_getdate@@CURL_OPENSSL_4&lt;000..</text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>__libc_alloca_cutoff@@GLIBC_PRIVATE&lt;00000000000853f0&gt; (1 samples, 0.40%)</title><rect x="147.4" y="117" width="4.8" height="15.0" fill="rgb(252,61,19)" rx="2" ry="2" />
+<text text-anchor="" x="150.43" y="127.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>curl_url_strerror@@CURL_OPENSSL_4&lt;0000000000065170&gt; (1 samples, 0.40%)</title><rect x="583.4" y="133" width="4.8" height="15.0" fill="rgb(233,140,21)" rx="2" ry="2" />
+<text text-anchor="" x="586.41" y="143.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>malloc@@GLIBC_2.2.5 (1 samples, 0.40%)</title><rect x="1166.3" y="133" width="4.7" height="15.0" fill="rgb(234,126,22)" rx="2" ry="2" />
+<text text-anchor="" x="1169.31" y="143.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>muduo::detail::startThread(void*)&lt;000000000005d850&gt; (116 samples, 46.59%)</title><rect x="10.0" y="213" width="549.7" height="15.0" fill="rgb(232,152,54)" rx="2" ry="2" />
+<text text-anchor="" x="13.00" y="223.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  >muduo::detail::startThread(void*)&lt;000000000005d850&gt;</text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>flowgate::http::Downstream::cancelled() const&lt;000000000003f8e0&gt; (1 samples, 0.40%)</title><rect x="559.7" y="133" width="4.8" height="15.0" fill="rgb(220,43,17)" rx="2" ry="2" />
+<text text-anchor="" x="562.72" y="143.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>std::thread::_State_impl&lt;std::thread::_Invoker&lt;std::tuple&lt;flowgate::http::Relay::Impl::Impl(flowgate::http::Timeouts, long)::{lambda(std::stop_token)#1}, std::stop_token&gt; &gt; &gt;::_M_run()&lt;000000000003f560&gt; (129 samples, 51.81%)</title><rect x="569.2" y="197" width="611.3" height="15.0" fill="rgb(234,205,19)" rx="2" ry="2" />
+<text text-anchor="" x="572.20" y="207.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  >std::thread::_State_impl&lt;std::thread::_Invoker&lt;std::tuple&lt;flowgate::http::Relay::Imp..</text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>flowgate::http::Downstream::flush()&lt;00000000000406f0&gt; (85 samples, 34.14%)</title><rect x="152.2" y="133" width="402.8" height="15.0" fill="rgb(219,124,7)" rx="2" ry="2" />
+<text text-anchor="" x="155.17" y="143.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  >flowgate::http::Downstream::flush()&lt;00000000000406f0&gt;</text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>muduo::net::Buffer::readFd(int, int*)&lt;0000000000057bc0&gt; (1 samples, 0.40%)</title><rect x="52.7" y="101" width="4.7" height="15.0" fill="rgb(234,179,34)" rx="2" ry="2" />
+<text text-anchor="" x="55.65" y="111.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>muduo::net::TcpServer::newConnection(int, muduo::net::InetAddress const&amp;)&lt;00000000000541f0&gt; (2 samples, 0.80%)</title><rect x="1180.5" y="117" width="9.5" height="15.0" fill="rgb(218,199,44)" rx="2" ry="2" />
+<text text-anchor="" x="1183.52" y="127.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>muduo::net::Channel::handleEvent(muduo::Timestamp)&lt;0000000000058670&gt; (2 samples, 0.80%)</title><rect x="1180.5" y="165" width="9.5" height="15.0" fill="rgb(232,41,49)" rx="2" ry="2" />
+<text text-anchor="" x="1183.52" y="175.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>curl_getdate@@CURL_OPENSSL_4&lt;0000000000052ad0&gt; (1 samples, 0.40%)</title><rect x="616.6" y="117" width="4.7" height="15.0" fill="rgb(234,227,50)" rx="2" ry="2" />
+<text text-anchor="" x="619.59" y="127.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>curl_easy_nextheader@@CURL_OPENSSL_4&lt;0000000000030610&gt; (1 samples, 0.40%)</title><rect x="1175.8" y="133" width="4.7" height="15.0" fill="rgb(208,168,32)" rx="2" ry="2" />
+<text text-anchor="" x="1178.78" y="143.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>flowgate::http::Relay::Impl::checkDeadlines()&lt;000000000003dcb0&gt; (1 samples, 0.40%)</title><rect x="1171.0" y="181" width="4.8" height="15.0" fill="rgb(209,100,30)" rx="2" ry="2" />
+<text text-anchor="" x="1174.04" y="191.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>curl_multi_poll@@CURL_OPENSSL_4&lt;000000000004c420&gt; (22 samples, 8.84%)</title><rect x="1062.0" y="181" width="104.3" height="15.0" fill="rgb(246,182,53)" rx="2" ry="2" />
+<text text-anchor="" x="1065.05" y="191.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  >curl_multi_p..</text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>(anonymous namespace)::execute(flowgate::gateway::Configuration const&amp;, flowgate::control::RouteTable&amp;, std::shared_ptr&lt;flowgate::http::Downstream&gt; const&amp;, std::__cxx11::basic_string&lt;char, std::char_traits&lt;char&gt;, std::allocator&lt;char&gt; &gt;, unsigned long, std::chrono::time_point&lt;std::chrono::_V2::steady_clock, std::chrono::duration&lt;long, std::ratio&lt;1l, 1000000000l&gt; &gt; &gt;, std::chrono::time_point&lt;std::chrono::_V2::steady_clock, std::chrono::duration&lt;long, std::ratio&lt;1l, 1000000000l&gt; &gt; &gt;, bool, flowgate::Dispatcher&amp;, std::shared_ptr&lt;flowgate::Dispatcher::Slot&gt;, flowgate::http::Relay&amp;) [clone .constprop.0]&lt;0000000000014290&gt; (1 samples, 0.40%)</title><rect x="559.7" y="149" width="4.8" height="15.0" fill="rgb(224,2,24)" rx="2" ry="2" />
+<text text-anchor="" x="562.72" y="159.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>muduo::net::EventLoop::loop()&lt;00000000000485c0&gt; (116 samples, 46.59%)</title><rect x="10.0" y="165" width="549.7" height="15.0" fill="rgb(228,112,4)" rx="2" ry="2" />
+<text text-anchor="" x="13.00" y="175.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  >muduo::net::EventLoop::loop()&lt;00000000000485c0&gt;</text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>curl_getdate@@CURL_OPENSSL_4&lt;0000000000052ad0&gt; (1 samples, 0.40%)</title><rect x="616.6" y="101" width="4.7" height="15.0" fill="rgb(214,36,11)" rx="2" ry="2" />
+<text text-anchor="" x="619.59" y="111.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>flowgate::Dispatcher::work(std::stop_token)&lt;00000000000375d0&gt; (2 samples, 0.80%)</title><rect x="559.7" y="181" width="9.5" height="15.0" fill="rgb(206,130,7)" rx="2" ry="2" />
+<text text-anchor="" x="562.72" y="191.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>muduo::detail::ThreadData::runInThread()&lt;000000000005ddb0&gt; (116 samples, 46.59%)</title><rect x="10.0" y="197" width="549.7" height="15.0" fill="rgb(239,186,37)" rx="2" ry="2" />
+<text text-anchor="" x="13.00" y="207.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  >muduo::detail::ThreadData::runInThread()&lt;000000000005ddb0&gt;</text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>std::__once_callable@@GLIBCXX_3.4.11&lt;0000000000000018&gt; (1 samples, 0.40%)</title><rect x="545.5" y="69" width="4.7" height="15.0" fill="rgb(237,5,17)" rx="2" ry="2" />
+<text text-anchor="" x="548.50" y="79.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>__nss_database_lookup@GLIBC_2.2.5&lt;0000000000151760&gt; (1 samples, 0.40%)</title><rect x="550.2" y="85" width="4.8" height="15.0" fill="rgb(233,195,39)" rx="2" ry="2" />
+<text text-anchor="" x="553.24" y="95.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>curl_getdate@@CURL_OPENSSL_4&lt;0000000000052ad0&gt; (34 samples, 13.65%)</title><rect x="882.0" y="117" width="161.1" height="15.0" fill="rgb(219,70,23)" rx="2" ry="2" />
+<text text-anchor="" x="884.97" y="127.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  >curl_getdate@@CURL_O..</text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>curl_url_strerror@@CURL_OPENSSL_4&lt;0000000000065170&gt; (1 samples, 0.40%)</title><rect x="1161.6" y="149" width="4.7" height="15.0" fill="rgb(240,173,28)" rx="2" ry="2" />
+<text text-anchor="" x="1164.57" y="159.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>std::error_code::default_error_condition() const@@GLIBCXX_3.4.11&lt;00000000000d4470&gt; (131 samples, 52.61%)</title><rect x="559.7" y="213" width="620.8" height="15.0" fill="rgb(248,85,19)" rx="2" ry="2" />
+<text text-anchor="" x="562.72" y="223.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  >std::error_code::default_error_condition() const@@GLIBCXX_3.4.11&lt;00000000000d4470&gt;</text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>curl_url_strerror@@CURL_OPENSSL_4&lt;0000000000065170&gt; (1 samples, 0.40%)</title><rect x="1175.8" y="149" width="4.7" height="15.0" fill="rgb(225,13,12)" rx="2" ry="2" />
+<text text-anchor="" x="1178.78" y="159.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>std::vector&lt;char, std::allocator&lt;char&gt; &gt;::_M_default_append(unsigned long)&lt;0000000000052ef0&gt; (1 samples, 0.40%)</title><rect x="550.2" y="101" width="4.8" height="15.0" fill="rgb(236,52,20)" rx="2" ry="2" />
+<text text-anchor="" x="553.24" y="111.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>muduo::net::TcpConnection::handleWrite()&lt;00000000000506b0&gt; (1 samples, 0.40%)</title><rect x="57.4" y="117" width="4.7" height="15.0" fill="rgb(219,55,48)" rx="2" ry="2" />
+<text text-anchor="" x="60.39" y="127.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>__write@@GLIBC_2.2.5&lt;00000000000f7a60&gt; (1 samples, 0.40%)</title><rect x="57.4" y="101" width="4.7" height="15.0" fill="rgb(221,44,18)" rx="2" ry="2" />
+<text text-anchor="" x="60.39" y="111.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>flowgate::http::Relay::Impl::finish(void*, CURLcode, bool)&lt;000000000003d8c0&gt; (1 samples, 0.40%)</title><rect x="1175.8" y="181" width="4.7" height="15.0" fill="rgb(246,152,41)" rx="2" ry="2" />
+<text text-anchor="" x="1178.78" y="191.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>curl_url_strerror@@CURL_OPENSSL_4&lt;0000000000065170&gt; (97 samples, 38.96%)</title><rect x="592.9" y="149" width="459.7" height="15.0" fill="rgb(233,132,49)" rx="2" ry="2" />
+<text text-anchor="" x="595.89" y="159.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  >curl_url_strerror@@CURL_OPENSSL_4&lt;0000000000065170&gt;</text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>std::thread::_State_impl&lt;std::thread::_Invoker&lt;std::tuple&lt;flowgate::Dispatcher::Dispatcher(flowgate::Limits, std::vector&lt;flowgate::AppLimits, std::allocator&lt;flowgate::AppLimits&gt; &gt;)::{lambda(std::stop_token)#1}, std::stop_token&gt; &gt; &gt;::_M_run()&lt;00000000000383c0&gt; (2 samples, 0.80%)</title><rect x="559.7" y="197" width="9.5" height="15.0" fill="rgb(220,228,36)" rx="2" ry="2" />
+<text text-anchor="" x="562.72" y="207.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>read@@GLIBC_2.2.5 (8 samples, 3.21%)</title><rect x="14.7" y="101" width="38.0" height="15.0" fill="rgb(234,147,18)" rx="2" ry="2" />
+<text text-anchor="" x="17.74" y="111.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  >rea..</text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>muduo::net::TcpConnection::handleRead(muduo::Timestamp)&lt;0000000000050340&gt; (1 samples, 0.40%)</title><rect x="52.7" y="117" width="4.7" height="15.0" fill="rgb(209,140,43)" rx="2" ry="2" />
+<text text-anchor="" x="55.65" y="127.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>clock_gettime@GLIBC_2.2.5 (1 samples, 0.40%)</title><rect x="863.0" y="101" width="4.8" height="15.0" fill="rgb(247,67,24)" rx="2" ry="2" />
+<text text-anchor="" x="866.01" y="111.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>std::__cxx11::basic_string&lt;char, std::char_traits&lt;char&gt;, std::allocator&lt;char&gt; &gt;::_M_mutate(unsigned long, unsigned long, char const*, unsigned long)&lt;000000000001de00&gt; (3 samples, 1.20%)</title><rect x="1028.9" y="53" width="14.2" height="15.0" fill="rgb(252,89,12)" rx="2" ry="2" />
+<text text-anchor="" x="1031.88" y="63.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>muduo::net::EventLoop::doPendingFunctors()&lt;0000000000048420&gt; (86 samples, 34.54%)</title><rect x="152.2" y="149" width="407.5" height="15.0" fill="rgb(216,190,53)" rx="2" ry="2" />
+<text text-anchor="" x="155.17" y="159.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  >muduo::net::EventLoop::doPendingFunctors()&lt;000000000004..</text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>muduo::net::EventLoop::queueInLoop(std::function&lt;void ()&gt;)&lt;0000000000048d20&gt; (1 samples, 0.40%)</title><rect x="521.8" y="101" width="4.7" height="15.0" fill="rgb(232,38,44)" rx="2" ry="2" />
+<text text-anchor="" x="524.81" y="111.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>curl_getdate@@CURL_OPENSSL_4&lt;0000000000052ad0&gt; (21 samples, 8.43%)</title><rect x="1062.0" y="149" width="99.6" height="15.0" fill="rgb(250,204,5)" rx="2" ry="2" />
+<text text-anchor="" x="1065.05" y="159.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  >curl_getdate..</text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>__write@@GLIBC_2.2.5&lt;00000000000f7a60&gt; (71 samples, 28.51%)</title><rect x="185.3" y="101" width="336.5" height="15.0" fill="rgb(205,170,15)" rx="2" ry="2" />
+<text text-anchor="" x="188.34" y="111.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  >__write@@GLIBC_2.2.5&lt;00000000000f7a60&gt;</text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>CURL_OPENSSL_4&lt;0000000000000000&gt; (1 samples, 0.40%)</title><rect x="611.8" y="117" width="4.8" height="15.0" fill="rgb(241,71,22)" rx="2" ry="2" />
+<text text-anchor="" x="614.85" y="127.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>flowgate::http::Relay::Impl::accept()&lt;000000000003de30&gt; (1 samples, 0.40%)</title><rect x="1166.3" y="181" width="4.7" height="15.0" fill="rgb(240,134,27)" rx="2" ry="2" />
+<text text-anchor="" x="1169.31" y="191.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>readv@@GLIBC_2.2.5&lt;00000000000fd4d0&gt; (1 samples, 0.40%)</title><rect x="52.7" y="85" width="4.7" height="15.0" fill="rgb(207,214,33)" rx="2" ry="2" />
+<text text-anchor="" x="55.65" y="95.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>std::uncaught_exception()@@GLIBCXX_3.4&lt;00000000000a7fb0&gt; (1 samples, 0.40%)</title><rect x="564.5" y="165" width="4.7" height="15.0" fill="rgb(237,215,8)" rx="2" ry="2" />
+<text text-anchor="" x="567.46" y="175.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>muduo::net::EventLoopThread::threadFunc()&lt;000000000005ad50&gt; (116 samples, 46.59%)</title><rect x="10.0" y="181" width="549.7" height="15.0" fill="rgb(251,53,47)" rx="2" ry="2" />
+<text text-anchor="" x="13.00" y="191.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  >muduo::net::EventLoopThread::threadFunc()&lt;000000000005ad50&gt;</text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>__clone@@GLIBC_2.2.5&lt;0000000000108230&gt; (247 samples, 99.20%)</title><rect x="10.0" y="245" width="1170.5" height="15.0" fill="rgb(213,58,23)" rx="2" ry="2" />
+<text text-anchor="" x="13.00" y="255.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  >__clone@@GLIBC_2.2.5&lt;0000000000108230&gt;</text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>curl_easy_cleanup@@CURL_OPENSSL_4&lt;0000000000025190&gt; (1 samples, 0.40%)</title><rect x="1175.8" y="165" width="4.7" height="15.0" fill="rgb(242,60,36)" rx="2" ry="2" />
+<text text-anchor="" x="1178.78" y="175.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>__poll@@GLIBC_2.2.5&lt;00000000000fb940&gt; (1 samples, 0.40%)</title><rect x="616.6" y="85" width="4.7" height="15.0" fill="rgb(231,140,26)" rx="2" ry="2" />
+<text text-anchor="" x="619.59" y="95.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>curl_url_strerror@@CURL_OPENSSL_4&lt;0000000000065170&gt; (1 samples, 0.40%)</title><rect x="863.0" y="117" width="4.8" height="15.0" fill="rgb(217,138,10)" rx="2" ry="2" />
+<text text-anchor="" x="866.01" y="127.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>pthread_mutex_lock@@GLIBC_2.2.5 (1 samples, 0.40%)</title><rect x="555.0" y="133" width="4.7" height="15.0" fill="rgb(219,1,10)" rx="2" ry="2" />
+<text text-anchor="" x="557.98" y="143.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>curl_mvsnprintf@@CURL_OPENSSL_4&lt;0000000000049430&gt; (1 samples, 0.40%)</title><rect x="588.2" y="117" width="4.7" height="15.0" fill="rgb(245,137,22)" rx="2" ry="2" />
+<text text-anchor="" x="591.15" y="127.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>__poll@@GLIBC_2.2.5&lt;00000000000fb940&gt; (21 samples, 8.43%)</title><rect x="1062.0" y="133" width="99.6" height="15.0" fill="rgb(205,98,44)" rx="2" ry="2" />
+<text text-anchor="" x="1065.05" y="143.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  >__poll@@GLIB..</text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>CURL_OPENSSL_4&lt;0000000000000000&gt; (44 samples, 17.67%)</title><rect x="621.3" y="117" width="208.5" height="15.0" fill="rgb(214,167,23)" rx="2" ry="2" />
+<text text-anchor="" x="624.33" y="127.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  >CURL_OPENSSL_4&lt;000000000000..</text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>muduo::net::EPollPoller::poll(int, std::vector&lt;muduo::net::Channel*, std::allocator&lt;muduo::net::Channel*&gt; &gt;*)&lt;000000000004a300&gt; (19 samples, 7.63%)</title><rect x="62.1" y="149" width="90.1" height="15.0" fill="rgb(213,70,25)" rx="2" ry="2" />
+<text text-anchor="" x="65.13" y="159.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  >muduo::net..</text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>curl_pushheader_byname@@CURL_OPENSSL_4&lt;000000000003b620&gt; (39 samples, 15.66%)</title><rect x="867.8" y="133" width="184.8" height="15.0" fill="rgb(216,39,52)" rx="2" ry="2" />
+<text text-anchor="" x="870.75" y="143.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  >curl_pushheader_byname@@..</text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>muduo::net::Acceptor::handleRead()&lt;0000000000057710&gt; (2 samples, 0.80%)</title><rect x="1180.5" y="133" width="9.5" height="15.0" fill="rgb(236,200,46)" rx="2" ry="2" />
+<text text-anchor="" x="1183.52" y="143.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>muduo::net::EventLoop::wakeup()&lt;0000000000048140&gt; (16 samples, 6.43%)</title><rect x="938.8" y="53" width="75.9" height="15.0" fill="rgb(250,176,16)" rx="2" ry="2" />
+<text text-anchor="" x="941.84" y="63.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  >muduo::n..</text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>flowgate::http::Downstream::cancelled() const&lt;000000000003f8e0&gt; (1 samples, 0.40%)</title><rect x="1171.0" y="165" width="4.8" height="15.0" fill="rgb(252,155,47)" rx="2" ry="2" />
+<text text-anchor="" x="1174.04" y="175.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>curl_multi_perform@@CURL_OPENSSL_4&lt;000000000004f3c0&gt; (103 samples, 41.37%)</title><rect x="573.9" y="181" width="488.1" height="15.0" fill="rgb(239,47,4)" rx="2" ry="2" />
+<text text-anchor="" x="576.94" y="191.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  >curl_multi_perform@@CURL_OPENSSL_4&lt;000000000004f3c0&gt;</text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>std::_Deque_base&lt;flowgate::http::Transfer, std::allocator&lt;flowgate::http::Transfer&gt; &gt;::_M_initialize_map(unsigned long)&lt;000000000003d330&gt; (1 samples, 0.40%)</title><rect x="1166.3" y="165" width="4.7" height="15.0" fill="rgb(248,209,13)" rx="2" ry="2" />
+<text text-anchor="" x="1169.31" y="175.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>pthread_mutex_lock@@GLIBC_2.2.5 (1 samples, 0.40%)</title><rect x="559.7" y="117" width="4.8" height="15.0" fill="rgb(211,175,34)" rx="2" ry="2" />
+<text text-anchor="" x="562.72" y="127.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>flowgate::http::Downstream::onProgress()&lt;0000000000040410&gt; (3 samples, 1.20%)</title><rect x="161.6" y="117" width="14.3" height="15.0" fill="rgb(217,105,42)" rx="2" ry="2" />
+<text text-anchor="" x="164.65" y="127.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>main&lt;00000000000111e0&gt; (2 samples, 0.80%)</title><rect x="1180.5" y="197" width="9.5" height="15.0" fill="rgb(211,50,42)" rx="2" ry="2" />
+<text text-anchor="" x="1183.52" y="207.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  ></text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>__write@@GLIBC_2.2.5&lt;00000000000f7a60&gt; (16 samples, 6.43%)</title><rect x="938.8" y="37" width="75.9" height="15.0" fill="rgb(217,185,13)" rx="2" ry="2" />
+<text text-anchor="" x="941.84" y="47.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  >__write@..</text>
+</g>
+<g class="func_g" onmouseover="s(this)" onmouseout="c()" onclick="zoom(this)">
+<title>__nss_database_lookup@GLIBC_2.2.5&lt;0000000000151760&gt; (6 samples, 2.41%)</title><rect x="910.4" y="53" width="28.4" height="15.0" fill="rgb(242,22,27)" rx="2" ry="2" />
+<text text-anchor="" x="913.40" y="63.5" font-size="12" font-family="Verdana" fill="rgb(0,0,0)"  >__..</text>
+</g>
+</svg>

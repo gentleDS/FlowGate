@@ -17,6 +17,7 @@ struct Sample {
     std::string received;
     long firstUs = -1;
     long totalUs = 0;
+    long launchLagUs = 0;
     long status = 0;
     bool success = false;
 };
@@ -65,6 +66,8 @@ void sendOne(Sample &sample, bool batch, bool direct, Clock::time_point schedule
     curl_easy_setopt(client, CURLOPT_WRITEDATA, &sample);
     std::this_thread::sleep_until(scheduled);
     sample.start = Clock::now();
+    sample.launchLagUs =
+        std::chrono::duration_cast<std::chrono::microseconds>(sample.start - scheduled).count();
     const auto code = curl_easy_perform(client);
     sample.totalUs = elapsed(sample.start);
     curl_easy_getinfo(client, CURLINFO_RESPONSE_CODE, &sample.status);
@@ -97,6 +100,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 16; ++i) {
         const auto &sample = samples[i];
         std::cout << (i < 10 ? "batch" : "chat") << ',' << sample.firstUs << ',' << sample.totalUs
-                  << ',' << sample.status << ',' << sample.success << '\n';
+                  << ',' << sample.launchLagUs << ',' << sample.status << ',' << sample.success
+                  << '\n';
     }
 }
