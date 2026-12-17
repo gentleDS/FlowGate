@@ -12,6 +12,7 @@ Link::Link(muduo::net::EventLoop *loop, const Endpoint &peer, std::string node,
       dispatcher_(dispatcher), routes_(routes) {}
 
 Link::~Link() {
+    routes_.disconnected(peer_.name());
     if (client_) {
         client_->stop();
         client_->disconnect();
@@ -33,6 +34,7 @@ void Link::connect() {
                 if (rpc::Transport::open(conn, self->tls_, false))
                     self->sync();
             } else {
+                self->routes_.disconnected(self->peer_.name());
                 self->calls_.disconnect();
                 // TCP 连通但证书错误时，立即重连会让两端反复执行昂贵的握手。
                 self->loop_->runAfter(self->retrySeconds_, [weak] {
@@ -73,17 +75,18 @@ void Link::sync() {
     report.set_node(node_);
     report.set_active(status.active);
     report.set_waiting(status.waiting);
-    report.set_applied_revision(routes_.revision());
-    const auto id = calls_.add([this](rpc::Pending::Reply reply) {
-        if (!reply) {
-            std::cerr << "control sync expired or disconnected\n";
-            return;
-        }
-        rpc::Routes routes;
-        if (routes.ParseFromString(*reply) && routes_.apply(routes)) {
-            std::cerr << "applied route revision " << routes.revision() << '\n';
-        }
-    });
+    routes_.report(report);
+    const auto id =
+        calls_.add([this, sent = std::chrono::steady_clock::now()](rpc::Pending::Reply reply) {
+            if (!reply) {
+                std::cerr << "control sync expired or disconnected\n";
+                return;
+            }
+            rpc::Routes routes;
+            if (routes.ParseFromString(*reply) && routes_.receive(peer_.name(), routes, sent)) {
+                std::cerr << "applied route revision " << routes.revision() << '\n';
+            }
+        });
     if (!channel->send(conn, rpc::encode(id, false, report.SerializeAsString()))) {
         calls_.finish(id, std::nullopt);
         return;

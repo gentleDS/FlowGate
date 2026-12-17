@@ -36,6 +36,8 @@ struct Configuration {
     unsigned providerAttempts = 1;
     std::vector<uint32_t> initialRoutes{0};
     std::string node;
+    std::string routingGroup;
+    unsigned routeQuorum = 1;
     control::Endpoints controllers;
     uint16_t listenPort = 8080;
     bool listenAll = false;

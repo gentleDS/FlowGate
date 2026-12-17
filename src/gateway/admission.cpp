@@ -12,8 +12,7 @@ Rejected exceeded(const quota::Budget &budget) {
 } // namespace
 
 Admission admit(const Configuration &config, control::RouteTable &routes, const Application &app,
-                const std::string &body, Clock::time_point deadline,
-                const http::Downstream &output) {
+                std::string &body, Clock::time_point deadline, const http::Downstream &output) {
     uint64_t allowed = UINT64_MAX;
 #ifdef FLOWGATE_REDIS
     auto budget = std::make_shared<quota::Budget>(config.redis, app.budget, app.id);

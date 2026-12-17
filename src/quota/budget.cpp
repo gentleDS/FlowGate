@@ -57,7 +57,6 @@ Reply evaluate(const RedisSettings &redis, const std::vector<Scope> &scopes, con
                  freeReplyObject);
 }
 
-constexpr auto kUsageBuffer = 256 * 1024;
 } // namespace
 
 Budget::Budget(const RedisSettings &redis, Policy policy, const std::string &application)
@@ -68,7 +67,7 @@ Budget::~Budget() {
     release(-1);
 }
 
-bool Budget::prepare(const std::string &body) {
+bool Budget::prepare(std::string &body) {
     if (!redis_.port)
         return true;
     std::unordered_set<std::string> fields;
@@ -84,9 +83,32 @@ bool Budget::prepare(const std::string &body) {
         false);
     if (json.contains("model") && json["model"].is_string())
         model_ = json["model"].get<std::string>();
-    if (duplicate || !json.is_object() ||
-        json.contains("max_tokens") == json.contains("max_completion_tokens")) {
+    if (duplicate || !json.is_object())
         return false;
+    bool rewrite = false;
+    // 预留的默认上限必须一并发给模型，不能只在本地账本中假定上限。
+    if (!json.contains("max_tokens") && !json.contains("max_completion_tokens") &&
+        redis_.defaultMaxTokens) {
+        json["max_completion_tokens"] = static_cast<unsigned>(redis_.defaultMaxTokens);
+        rewrite = true;
+    }
+    if (json.contains("max_tokens") == json.contains("max_completion_tokens"))
+        return false;
+    if (redis_.requestStreamUsage && json.contains("stream") && json["stream"] == true) {
+        if (!json.contains("stream_options"))
+            json["stream_options"] = Json::object();
+        auto &options = json["stream_options"];
+        if (!options.is_object())
+            return false;
+        if (!options.contains("include_usage")) {
+            options["include_usage"] = true;
+            rewrite = true;
+        }
+    }
+    if (rewrite) {
+        body = json.dump();
+        if (body.size() > 1024 * 1024)
+            return false;
     }
     const auto &limit =
         json.at(json.contains("max_tokens") ? "max_tokens" : "max_completion_tokens");
@@ -132,70 +154,42 @@ int Budget::reserve(std::chrono::steady_clock::time_point deadline, const Scope 
         args.push_back(std::to_string(scope.policy.tpm));
         args.push_back(std::to_string(scope.policy.maxInFlight));
     }
-    auto reply = evaluate(redis_, scopes_, reserveScript, std::move(args));
-    if (!reply)
+    auto attempt = redis_.availability.enter();
+    if (!attempt)
+        return 503;
+    Reply reply(nullptr, freeReplyObject);
+    try {
+        reply = evaluate(redis_, scopes_, reserveScript, std::move(args));
+    } catch (...) {
+        redis_.availability.finish(*attempt, false);
+        throw;
+    }
+    const bool replied = reply && ((reply->type == REDIS_REPLY_STRING && reply->len) ||
+                                   (reply->type == REDIS_REPLY_INTEGER && reply->integer != 0 &&
+                                    reply->integer >= -static_cast<long long>(scopes_.size()) &&
+                                    reply->integer <= static_cast<long long>(scopes_.size())));
+    redis_.availability.finish(*attempt, replied);
+    if (!replied)
         return 503;
     if (reply->type == REDIS_REPLY_INTEGER) {
         const auto reason = reply->integer;
-        if (!reason || reason < -3 || reason > 3 ||
-            static_cast<std::size_t>(std::abs(reason)) > scopes_.size())
-            return 503;
         concurrencyDenied_ = reason > 0;
         deniedLayer_ = static_cast<int>(std::abs(reason));
         return 429;
     }
-    if (reply->type != REDIS_REPLY_STRING)
-        return 503;
     ticket_.assign(reply->str, reply->len);
-    return ticket_.empty() ? 503 : 200;
-}
-
-void Budget::parseUsage(std::string_view input) {
-    auto value = Json::parse(input, nullptr, false);
-    if (!value.is_object() || !value.contains("usage") || !value["usage"].is_object()) {
-        return;
-    }
-    const auto &usage = value["usage"];
-    if (usage.contains("total_tokens") && usage["total_tokens"].is_number_unsigned() &&
-        usage["total_tokens"] <= 1000000000) {
-        actual_ = usage["total_tokens"].get<int>();
-    }
+    return 200;
 }
 
 void Budget::observe(std::string_view bytes, bool streaming) {
-    if (ticket_.empty() || overflow_) {
-        return;
-    }
-    streaming_ = streaming;
-    // SSE 只旁路读取 data 行。支持一行跨多个回调、一个回调含多行。
-    // 过大的观测数据只停止用量解析，不中断主响应，也不撤销预留。
-    while (!bytes.empty()) {
-        auto newline = streaming ? bytes.find('\n') : std::string_view::npos;
-        auto part = bytes.substr(0, newline);
-        if (buffer_.size() + part.size() > kUsageBuffer) {
-            overflow_ = true;
-            return;
-        }
-        buffer_.append(part);
-        if (newline == std::string_view::npos) {
-            return;
-        }
-        if (buffer_.starts_with("data:")) {
-            parseUsage(std::string_view(buffer_).substr(5));
-        }
-        buffer_.clear();
-        bytes.remove_prefix(newline + 1);
-    }
+    if (!ticket_.empty())
+        usage_.observe(bytes, streaming);
 }
 
 void Budget::settle(bool completed) {
-    if (ticket_.empty()) {
+    if (ticket_.empty())
         return;
-    }
-    if (completed && !overflow_ && !streaming_) {
-        parseUsage(buffer_);
-    }
-    release(completed && !overflow_ ? actual_.value_or(-1) : -1);
+    release(completed ? usage_.finish().value_or(-1) : -1);
 }
 
 void Budget::release(int actual) noexcept {
@@ -209,7 +203,12 @@ void Budget::release(int actual) noexcept {
         // 析构路径不能抛出，保留预扣和租约直至过期。
     }
     ticket_.clear();
+    if (actual >= 0)
+        ++redis_.observed;
+    else
+        ++redis_.estimated;
     if (!reply || reply->type != REDIS_REPLY_INTEGER) {
+        ++redis_.unconfirmed;
         std::fputs("flowgate: quota release unconfirmed, relying on expiry\n", stderr);
     }
 }

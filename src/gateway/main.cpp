@@ -3,6 +3,7 @@
 #include "gateway/admission.h"
 #include "gateway/config.h"
 #include "gateway/metrics.h"
+#include "gateway/tasks.h"
 #include "http/downstream.h"
 #include "http/relay.h"
 #include "scheduling/dispatcher.h"
@@ -33,6 +34,7 @@ using Clock = std::chrono::steady_clock;
 using flowgate::Dispatcher;
 using flowgate::gateway::Configuration;
 using flowgate::gateway::setting;
+using flowgate::gateway::Tasks;
 
 static_assert(std::atomic<bool>::is_always_lock_free);
 std::atomic<bool> reloadRequested{false};
@@ -61,6 +63,7 @@ struct Session {
     std::shared_ptr<Downstream> output;
     std::optional<muduo::net::TimerId> timer;
     Dispatcher::Ticket ticket = Dispatcher::rejected;
+    std::optional<Tasks::Key> task;
     bool dispatched = false;
     bool continued = false;
 
@@ -94,6 +97,16 @@ struct Service {
     void shutdownTick(muduo::net::EventLoop &loop);
     Clock::time_point cutoff{};
     PressureStats pressure{};
+    Tasks tasks{};
+    flowgate::gateway::Traffic traffic{};
+    void forget(const SessionPtr &session) {
+        if (session->task) {
+            tasks.erase(*session->task);
+            session->task.reset();
+        }
+    }
+    void requestCancel(const TcpConnectionPtr &conn,
+                       const http::request<http::string_body> &request);
 
     void connectionChanged(const TcpConnectionPtr &conn);
     void begin(const TcpConnectionPtr &conn, bool reused);
@@ -143,6 +156,7 @@ void Service::connectionChanged(const TcpConnectionPtr &conn) {
         clients.erase(conn);
     }
     if (auto session = boost::any_cast<SessionPtr>(conn->getMutableContext())) {
+        forget(*session);
         (*session)->output->cancel();
         (*session)->cancelTimer(conn->getLoop());
         if ((*session)->ticket != Dispatcher::rejected) {
@@ -158,7 +172,9 @@ void Service::begin(const TcpConnectionPtr &conn, bool reused) {
         return;
     }
     if (reused) {
-        boost::any_cast<SessionPtr>(conn->getContext())->cancelTimer(conn->getLoop());
+        auto previous = boost::any_cast<SessionPtr>(conn->getContext());
+        forget(previous);
+        previous->cancelTimer(conn->getLoop());
     }
     auto session = std::make_shared<Session>(
         conn, [this](const auto &client) { begin(client, true); }, pressure, log, relay);
@@ -189,7 +205,8 @@ void execute(const Configuration &config, flowgate::control::RouteTable &routes,
              const std::shared_ptr<Downstream> &output, std::string body,
              const flowgate::gateway::Application &app, Clock::time_point deadline,
              Clock::time_point queueDeadline, bool keepAlive, Dispatcher &dispatcher,
-             Dispatcher::Permit permit, flowgate::http::Relay &relay) {
+             Dispatcher::Permit permit, flowgate::http::Relay &relay,
+             flowgate::gateway::Traffic &traffic) {
     if (output->cancelled()) {
         return;
     }
@@ -217,13 +234,14 @@ void execute(const Configuration &config, flowgate::control::RouteTable &routes,
     };
     settle = [budget](bool completed) { budget->settle(completed); };
 #endif
-    transfer.done = [route, output, settle = std::move(settle), &dispatcher,
+    transfer.done = [route, output, &traffic, settle = std::move(settle), &dispatcher,
                      permit = std::move(permit)](flowgate::http::Result result) mutable {
+        traffic.completed(route->index(), result);
         using Outcome = flowgate::control::RouteTable::Outcome;
         route->finish(result.upstreamFailed     ? Outcome::Failed
                       : result.receivedResponse ? Outcome::Healthy
                                                 : Outcome::Neutral,
-                      result.retryAfter);
+                      result.retryAfter, result.firstBodyMs, result.limited);
         // Redis 结算交回工作线程，避免一次慢查询阻塞整个 curl 事件循环。
         dispatcher.complete(std::move(permit), [output, settle = std::move(settle), result] {
             output->finish(result.complete, result.reusable);
@@ -232,6 +250,25 @@ void execute(const Configuration &config, flowgate::control::RouteTable &routes,
         });
     };
     relay.submit(std::move(transfer));
+}
+
+constexpr std::string_view kCancelPrefix = "/v1/requests/";
+
+void Service::requestCancel(const TcpConnectionPtr &conn,
+                            const http::request<http::string_body> &request) {
+    const auto path = request.target();
+    std::string id(path.data() + kCancelPrefix.size(), path.size() - kCancelPrefix.size());
+    if (!Tasks::valid(id) || !request.body().empty())
+        return reject(conn, 400, "invalid cancellation");
+    std::shared_lock guard(config.appMutex);
+    auto index = config.identify(request);
+    if (!index)
+        return reject(conn, 401, "invalid application key");
+    if (!tasks.cancel({config.applications[*index].id, id}))
+        return reject(conn, 404, "task not found");
+    conn->send("HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    conn->shutdown();
+    conn->forceCloseWithDelay(2);
 }
 
 void Service::onRequest(const TcpConnectionPtr &conn, muduo::net::Buffer *input) {
@@ -274,7 +311,9 @@ void Service::onRequest(const TcpConnectionPtr &conn, muduo::net::Buffer *input)
     auto request = parser.release();
     if (request.method() == http::verb::get &&
         (request.target() == "/healthz" || request.target() == "/readyz")) {
-        const bool ok = request.target() == "/healthz" || (!draining.test() && routes.available());
+        const bool ok =
+            request.target() == "/healthz" ||
+            (!draining.test() && routes.available() && !config.redis.availability.stats().blocked);
         const std::string body = ok ? "ok\n" : "unavailable\n";
         conn->send(std::string("HTTP/1.1 ") + (ok ? "200 OK" : "503 Unavailable") +
                    "\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: " +
@@ -290,11 +329,16 @@ void Service::onRequest(const TcpConnectionPtr &conn, muduo::net::Buffer *input)
             return reject(conn, 401, "invalid metrics key");
         }
         // 监控查询不占用业务工作线程，队列饱和时仍能取到同一时刻的计数。
-        conn->send(flowgate::gateway::metricsResponse(dispatcher.stats(), pressure));
+        conn->send(flowgate::gateway::metricsResponse(dispatcher.stats(), pressure, routes.stats(),
+                                                      config.redis, traffic));
         conn->shutdown();
         conn->forceCloseWithDelay(2);
         return;
     }
+    if (request.method() == http::verb::delete_ &&
+        std::string_view(request.target().data(), request.target().size())
+            .starts_with(kCancelPrefix))
+        return requestCancel(conn, request);
     if (request.method() != http::verb::post || request.target() != "/v1/chat/completions") {
         return reject(conn, 404, "unknown route");
     }
@@ -314,18 +358,50 @@ void Service::onRequest(const TcpConnectionPtr &conn, muduo::net::Buffer *input)
     const auto queueDeadline = now + std::chrono::milliseconds(delay);
     const bool keepAlive = request.version() == 11 && request.keep_alive();
     const auto &app = config.applications[*appIndex];
+    // 自定义任务名让排队阶段也能被取消。追踪 ID 始终由服务端生成并单独透传。
+    constexpr auto header = "X-FlowGate-Task-ID";
+    auto name = request.count(header) ? std::string(request[header]) : session->output->trace.id();
+    if (request.count(header) > 1 || !Tasks::valid(name))
+        return reject(conn, 400, "invalid task id");
+    Tasks::Key key{app.id, std::move(name)};
+    auto notify = [this, weak = std::weak_ptr(conn), target = std::weak_ptr(session)] {
+        if (auto client = weak.lock())
+            client->getLoop()->queueInLoop([this, client, target] {
+                auto expected = target.lock();
+                auto current = boost::any_cast<SessionPtr>(client->getMutableContext());
+                // 连接可能已经复用，迟到的取消绝不能影响下一条请求。
+                if (!client->connected() || !expected || !current || *current != expected ||
+                    !expected->task)
+                    return;
+                traffic.cancelling();
+                expected->cancelTimer(client->getLoop());
+                if (dispatcher.withdraw(expected->ticket, Dispatcher::Reason::Disconnected)) {
+                    forget(expected);
+                    return reject(client, 409, "request cancelled");
+                }
+                // 已开始的 SSE 无法再发送另一份 HTTP 状态行，沿用断连回收路径。
+                expected->output->cancel();
+                relay.wake();
+                client->forceClose();
+            });
+    };
+    if (!tasks.insert(key, std::move(notify)))
+        return reject(conn, 409, "task already active");
+    session->task = std::move(key);
     session->ticket = dispatcher.submitAsync(
         app.slot, [output = session->output, body = std::move(request.body()), this, keepAlive,
-                   deadline, queueDeadline, app](Dispatcher::Permit permit) mutable {
+                   deadline, queueDeadline, app, now](Dispatcher::Permit permit) mutable {
             try {
+                traffic.dequeued(app.limits.lane == flowgate::Lane::Batch, Clock::now() - now);
                 execute(config, routes, output, std::move(body), app, deadline, queueDeadline,
-                        keepAlive, dispatcher, std::move(permit), relay);
+                        keepAlive, dispatcher, std::move(permit), relay, traffic);
             } catch (const std::exception &) {
                 output->finish(false);
             }
         });
     admission.unlock();
     if (session->ticket == Dispatcher::rejected) {
+        forget(session);
         return reject(conn, 429, "queue full");
     }
     // 回调和断连都在连接所属的 I/O 线程执行。与工作线程的竞争由 withdraw 串行化。
@@ -334,6 +410,7 @@ void Service::onRequest(const TcpConnectionPtr &conn, muduo::net::Buffer *input)
                                                                 ticket = session->ticket, this] {
         if (auto client = weak.lock(); client && client->connected() &&
                                        dispatcher.withdraw(ticket, Dispatcher::Reason::Expired)) {
+            forget(boost::any_cast<SessionPtr>(client->getContext()));
             reject(client, 504, "queue timeout");
         }
     });
@@ -351,7 +428,8 @@ int main() {
     }
     {
         muduo::net::EventLoop loop;
-        flowgate::control::RouteTable routes(config.upstreams.size(), config.initialRoutes);
+        flowgate::control::RouteTable routes(config.upstreams.size(), config.initialRoutes,
+                                             config.routingGroup, config.routeQuorum);
         flowgate::control::Maintenance maintenance;
         if (!maintenance.start(routes, config.upstreams, setting("FG_ROUTE_CACHE"),
                                setting("FG_HEALTH_PATH"))) {

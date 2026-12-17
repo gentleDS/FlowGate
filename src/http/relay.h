@@ -26,6 +26,8 @@ struct Result {
     bool reusable = false;
     bool receivedResponse = false; // 本地错误不算上游探测成功。
     long retryAfter = 0;
+    uint32_t firstBodyMs = 0;
+    bool limited = false;
 };
 
 struct Transfer {

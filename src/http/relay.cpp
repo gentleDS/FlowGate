@@ -56,7 +56,9 @@ struct Exchange {
     Transfer request;
     Headers headers;
     std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> easy{curl_easy_init(), curl_easy_cleanup};
-    Clock::time_point last = Clock::now();
+    const Clock::time_point submitted = Clock::now();
+    Clock::time_point last = submitted;
+    uint32_t firstBodyMs = 0;
     Clock::time_point pausedAt{};
     bool started = false;
     bool streaming = false;
@@ -67,6 +69,12 @@ struct Exchange {
     Downstream::Status send(std::string_view bytes) {
         std::string head;
         if (!started) {
+            if (!bytes.empty() && !firstBodyMs) {
+                const auto ms =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - submitted)
+                        .count();
+                firstBodyMs = static_cast<uint32_t>(std::clamp<int64_t>(ms, 1, 3600000));
+            }
             head = responseHead(easy.get(), request.keepAlive, bodyAllowed);
             streaming = head.find("text/event-stream") != std::string::npos;
         }
@@ -140,8 +148,13 @@ struct Exchange {
             curl_off_t retry = 0;
             if (status == 429 || status == 503)
                 curl_easy_getinfo(easy.get(), CURLINFO_RETRY_AFTER, &retry);
-            return {send({}) == Downstream::Status::Written, status >= 500, request.keepAlive, true,
-                    static_cast<long>(std::clamp<curl_off_t>(retry, 0, 3600))};
+            return {send({}) == Downstream::Status::Written,
+                    status >= 500,
+                    request.keepAlive,
+                    true,
+                    static_cast<long>(std::clamp<curl_off_t>(retry, 0, 3600)),
+                    firstBodyMs,
+                    status == 429};
         }
         const bool failed = !local && code != CURLE_WRITE_ERROR;
         if (started)

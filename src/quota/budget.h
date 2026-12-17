@@ -1,4 +1,7 @@
 #pragma once
+#include "quota/availability.h"
+#include "quota/usage.h"
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <optional>
@@ -13,6 +16,10 @@ struct RedisSettings {
     std::string host = "127.0.0.1";
     uint16_t port = 0;
     std::string password;
+    int defaultMaxTokens = 0;
+    bool requestStreamUsage = false;
+    mutable Availability availability;
+    mutable std::atomic<uint64_t> observed{0}, estimated{0}, unconfirmed{0};
 };
 
 struct Policy {
@@ -33,7 +40,7 @@ class Budget {
     ~Budget();
     Budget(const Budget &) = delete;
     Budget &operator=(const Budget &) = delete;
-    bool prepare(const std::string &body);
+    bool prepare(std::string &body);
     const std::string &model() const {
         return model_;
     }
@@ -53,7 +60,6 @@ class Budget {
     void settle(bool completed);
 
   private:
-    void parseUsage(std::string_view json);
     void release(int actual) noexcept;
     const RedisSettings &redis_;
     std::vector<Scope> scopes_;
@@ -62,9 +68,6 @@ class Budget {
     int deniedLayer_ = 1;
     bool concurrencyDenied_ = false;
     std::string ticket_;
-    std::string buffer_;
-    bool overflow_ = false;
-    bool streaming_ = false;
-    std::optional<int> actual_;
+    Usage usage_;
 };
 } // namespace flowgate::quota

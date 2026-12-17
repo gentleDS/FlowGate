@@ -2,7 +2,7 @@
 
 面向在线对话、Agent 和离线批处理的 C++20 网关。多个应用使用独立密钥共享模型上游，按应用控制并发、排队和请求预算，支持 HTTP/1.1 与 SSE。
 
-**当前版本 v0.22.0** · [网关 CPU 采样与火焰图复现](docs/releases/v0.22/README.md)
+**当前版本 v0.23.0** · [集群负载选路、任务取消与配额治理](docs/releases/v0.23/README.md) · 已编译，待功能验收
 
 | 入口 | 工作内容 |
 |---|---|
@@ -41,6 +41,7 @@
 - [v0.20.0 按供应商可用额度重选模型端点](docs/releases/v0.20/README.md)
 - [v0.21.0 SSE 背压恢复与下游分块写入](docs/releases/v0.21/README.md)
 - [v0.22.0 网关 CPU 采样与火焰图复现](docs/releases/v0.22/README.md)
+- [v0.23.0 集群负载选路、任务取消与配额治理](docs/releases/v0.23/README.md)
 
 </details>
 

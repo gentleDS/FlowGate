@@ -109,6 +109,12 @@ bool Configuration::load() {
         return false;
     }
     limits.fifoBaseline = setting("FG_BENCH_FIFO") == "1";
+    const auto streamUsage = setting("FG_STREAM_USAGE", "0");
+    if ((streamUsage != "0" && streamUsage != "1") ||
+        !positiveSetting("FG_DEFAULT_MAX_TOKENS", redis.defaultMaxTokens) ||
+        redis.defaultMaxTokens > 1000000)
+        return false;
+    redis.requestStreamUsage = streamUsage == "1";
     redis.host = setting("FG_REDIS_HOST", "127.0.0.1");
     in_addr address{};
     if (!positiveSetting("FG_REDIS_PORT", redis.port) || !positiveSetting("FG_RPM", policy.rpm) ||
@@ -117,8 +123,8 @@ bool Configuration::load() {
         policy.maxInFlight > 65536 || !readSecret("FG_REDIS_PASSWORD", redis.password) ||
         inet_pton(AF_INET, redis.host.c_str(), &address) != 1 ||
         (ntohl(address.s_addr) >> 24 != 127 && redis.password.empty()) ||
-        (!redis.port &&
-         (policy.maxInFlight || !redis.password.empty() || std::getenv("FG_REDIS_HOST")))) {
+        (!redis.port && (policy.maxInFlight || redis.defaultMaxTokens || redis.requestStreamUsage ||
+                         !redis.password.empty() || std::getenv("FG_REDIS_HOST")))) {
         return false;
     }
 #ifndef FLOWGATE_REDIS
@@ -153,6 +159,17 @@ bool Configuration::load() {
     } else if (controller && setting("FG_ZOOKEEPER").empty()) {
         controllers.push_back({"127.0.0.1", controller});
     }
+    routingGroup = setting("FG_ROUTING_GROUP");
+    if (!positiveSetting("FG_ROUTE_QUORUM", routeQuorum) ||
+        (routeQuorum > 1 &&
+         (routeQuorum > controllers.size() || 2 * routeQuorum <= controllers.size())) ||
+        (!routingGroup.empty() &&
+         (routingGroup.size() > 64 || !std::getenv("FG_NODE") ||
+          routingGroup.find_first_not_of(
+              "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") !=
+              std::string::npos ||
+          (controllers.empty() && setting("FG_ZOOKEEPER").empty()))))
+        return false;
     if (const auto *file = std::getenv("FG_MODELS_FILE")) {
         if (!redis.port || std::getenv("FG_UPSTREAM") || std::getenv("FG_BACKUP") ||
             std::getenv("FG_UPSTREAM_KEY") || std::getenv("FG_UPSTREAM_KEY_FILE") ||

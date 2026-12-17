@@ -24,7 +24,7 @@ struct Rejected {
 
 using Admission = std::variant<Admitted, Rejected>;
 Admission admit(const Configuration &config, control::RouteTable &routes, const Application &app,
-                const std::string &body, std::chrono::steady_clock::time_point deadline,
+                std::string &body, std::chrono::steady_clock::time_point deadline,
                 const http::Downstream &output);
 
 } // namespace flowgate::gateway

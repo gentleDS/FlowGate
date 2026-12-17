@@ -6,10 +6,31 @@ message Report {
   uint32 active = 2;
   uint32 waiting = 3;
   uint64 applied_revision = 4;
+  // 显式共享同一个端点目录的网关才加入集群调度。端点按配置下标排列。
+  string routing_group = 5;
+  repeated EndpointLoad loads = 6;
+  repeated uint32 applied_indices = 7;
+}
+
+message EndpointLoad {
+  uint32 inflight = 1;
+  uint32 first_body_ms = 2;
+  uint32 failure_permille = 3;
+}
+
+// 临时建议独立于持久化的路由版本。负载排除本次上报的网关自身。
+message Feedback {
+  string routing_group = 1;
+  uint32 peers = 2;
+  uint32 active = 3;
+  uint32 waiting = 4;
+  repeated uint32 remote_inflight = 5;
+  repeated uint32 penalty_permille = 6;
 }
 
 // 只分发预配置上游的编号，控制端不能指定携带密钥的任意新 URL。
 message Routes {
   uint64 revision = 1;
   repeated uint32 indices = 2;
+  Feedback feedback = 3;
 }

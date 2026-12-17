@@ -1,4 +1,5 @@
 #include "control.pb.h"
+#include "control/cluster.h"
 #include "control/registry.h"
 #include "rpc/frame.h"
 #include "rpc/transport.h"
@@ -61,7 +62,7 @@ bool reload(const std::string &path, Routes &current) {
 }
 
 void handle(const muduo::net::TcpConnectionPtr &conn, muduo::net::Buffer *input,
-            const std::string &snapshot) {
+            const Routes &routes, flowgate::control::Cluster &cluster) {
     for (;;) {
         Frame frame;
         const auto result = decode(*input, frame);
@@ -78,6 +79,7 @@ void handle(const muduo::net::TcpConnectionPtr &conn, muduo::net::Buffer *input,
         std::cout << "node=" << report.node() << " active=" << report.active()
                   << " waiting=" << report.waiting()
                   << " applied_revision=" << report.applied_revision() << std::endl;
+        const auto snapshot = cluster.respond(conn->name(), report, routes).SerializeAsString();
         if (!Transport::get(conn)->send(conn, encode(frame.header.request_id(), true, snapshot)))
             return;
     }
@@ -139,7 +141,8 @@ int main(int argc, char **argv) {
         return 2;
     }
     muduo::net::EventLoop loop;
-    auto snapshot = routes.SerializeAsString();
+    Cluster cluster;
+    loop.runEvery(1.0, [&cluster] { cluster.expire(); });
     if (fromFile) {
         loop.runEvery(0.25, [&, path = std::string(argv[3])] {
             if (!reloadRequested.test(std::memory_order_relaxed)) {
@@ -147,7 +150,7 @@ int main(int argc, char **argv) {
             }
             reloadRequested.clear(std::memory_order_relaxed);
             if (reload(path, routes)) {
-                snapshot = routes.SerializeAsString();
+                cluster.reset();
                 std::cerr << "serving revision " << routes.revision() << std::endl;
             } else {
                 std::cerr << "ignored route update, keeping revision " << routes.revision()
@@ -157,8 +160,9 @@ int main(int argc, char **argv) {
     }
     muduo::net::TcpServer server(&loop, muduo::net::InetAddress(local.ip, local.port),
                                  "controller");
-    server.setConnectionCallback([&gateways, &tls](const auto &conn) {
+    server.setConnectionCallback([&gateways, &tls, &cluster](const auto &conn) {
         if (!conn->connected()) {
+            cluster.disconnect(conn->name());
             return;
         }
         if (!gateways.empty() && !gateways.contains(conn->peerAddress().toIp())) {
@@ -168,10 +172,10 @@ int main(int argc, char **argv) {
         // forceClose 异步执行。只有通过来源检查的连接才能进入解帧逻辑。
         Transport::open(conn, tls, true);
     });
-    server.setMessageCallback([&snapshot](const auto &conn, auto *input, auto) {
+    server.setMessageCallback([&routes, &cluster](const auto &conn, auto *input, auto) {
         if (auto *channel = Transport::get(conn)) {
             if (auto *plain = channel->receive(conn, input))
-                handle(conn, plain, snapshot);
+                handle(conn, plain, routes, cluster);
         }
     });
     const auto *hosts = std::getenv("FG_ZOOKEEPER");
